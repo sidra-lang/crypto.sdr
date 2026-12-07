@@ -18,11 +18,15 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Install Clang & Wasm32 toolchain (Linux)
+      - name: Install Clang & WasmGC toolchain (Linux)
         run: |
           sudo rm -f /etc/apt/sources.list.d/microsoft*.list /etc/apt/sources.list.d/azure*.list
           sudo apt-get update
-          sudo apt-get install -y clang lld xz-utils curl ca-certificates z3
+          sudo apt-get install -y clang xz-utils curl ca-certificates python3-pip
+          python3 -m pip install --break-system-packages z3-solver || python3 -m pip install z3-solver
+          Z3_SCRIPTS="$(python3 -c 'import sysconfig; print(sysconfig.get_path("scripts", "posix_user"))')"
+          if [ -x "$Z3_SCRIPTS/z3" ]; then echo "$Z3_SCRIPTS" >> "$GITHUB_PATH"; fi
+          if [ -x "$HOME/.local/bin/z3" ]; then echo "$HOME/.local/bin" >> "$GITHUB_PATH"; fi
 
       - name: Resolve Sidra compiler commit
         id: sidra-rev
@@ -63,7 +67,7 @@ jobs:
             echo "/opt/homebrew/opt/lld/bin" >> "$GITHUB_PATH"
           fi
 
-      - name: Typecheck, verify, docs, unit tests & JS/Wasm32 smoke check
+      - name: Typecheck, verify, docs, unit tests & JS/WasmGC smoke check
         env:
           MACOSX_DEPLOYMENT_TARGET: "14.0"
         run: |
@@ -73,5 +77,5 @@ jobs:
           sidra test
           sidra --src-root src --target js -o /tmp/crypto_spec.mjs tests/spec.sdr
           node /tmp/crypto_spec.mjs
-          sidra --src-root src --target wasm32 --opt z --strip -o /tmp/crypto_spec.wasm tests/spec.sdr
+          sidra --src-root src --target wasm-gc -o /tmp/crypto_spec.wasm tests/spec.sdr
           test -s /tmp/crypto_spec.wasm
