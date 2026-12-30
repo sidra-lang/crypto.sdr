@@ -16,7 +16,7 @@ Add to your `sidra.toml`:
 
 ```toml
 [deps]
-crypto = { git = "github.com/sidra-lang/crypto.sdr", version = "0.1.0" }
+crypto = { git = "github.com/sidra-lang/crypto.sdr", version = "0.2.0" }
 ```
 
 ```sidra
