@@ -6,9 +6,16 @@ use crypto.{
     hexEncode, hexEncodeUpper, hexEncodeBytes, hexEncodeBytesUpper, hexDecode, hexDecodeBytes,
     base64Encode, base64Decode, base64EncodeBytes, base64DecodeBytes,
     base64UrlEncode, base64UrlEncodeNoPad, base64UrlDecode,
-    base64UrlEncodeBytes, base64UrlEncodeBytesNoPad, base64UrlDecodeBytes
+    base64UrlEncodeBytes, base64UrlEncodeBytesNoPad, base64UrlDecodeBytes,
+    base64EncodeRaw, base64DecodeRaw, base64EncodeImm, base64DecodeImm,
+    base64UrlEncodeRaw, base64UrlDecodeRaw, sha256HexRaw, sha256HexImm
 }
-use std.result.{Ok, Err}
+use std.bytes.{
+    Bytes as RawBytes, ImmBytes,
+    bytesZeroed, bytesLen as rawLen, bytesGet as rawGet, bytesSet as rawSet,
+    bytesFromString as rawFromString, bytesToString as rawToString, bytesToImm
+}
+use std.result.{Result, Ok, Err}
 use std.str.intToStr
 use sys.io.eprintLn
 use sys.proc.exit
@@ -24,6 +31,268 @@ def assertTrue(name: String, cond: Bool): Void =
         eprintLn("FAIL [" + name + "]: expected true");
         exit(1)
     } else ()
+
+def fillPattern(b: RawBytes, i: Int, n: Int, seed: Int): Void =
+    if (i >= n) ()
+    else {
+        rawSet(b, i, (i * 37 + seed) & 255);
+        fillPattern(b, i + 1, n, seed)
+    }
+
+def copyRawToArr(b: RawBytes, arr: MutArray Int, i: Int, n: Int): Void =
+    if (i >= n) ()
+    else {
+        arraySet(arr, i, rawGet(b, i));
+        copyRawToArr(b, arr, i + 1, n)
+    }
+
+def rawBytesToLegacy(b: RawBytes): Bytes = {
+    let n = rawLen(b);
+    let arr = arrayNew(n, 0);
+    copyRawToArr(b, arr, 0, n);
+    MkBytes(arr, n)
+}
+
+def checkRawBytesIdx(name: String, expected: RawBytes, actual: RawBytes, i: Int, le: Int): Void =
+    if (i >= le) ()
+    else if (rawGet(expected, i) != rawGet(actual, i)) {
+        eprintLn(
+            "FAIL [" + name + "]: byte[" + intToStr(i) + "] expected "
+            + intToStr(rawGet(expected, i)) + ", got " + intToStr(rawGet(actual, i))
+        );
+        exit(1)
+    } else checkRawBytesIdx(name, expected, actual, i + 1, le)
+
+def assertRawBytesEq(name: String, expected: RawBytes, actual: RawBytes): Void = {
+    let le = rawLen(expected);
+    let la = rawLen(actual);
+    if (le != la) {
+        eprintLn("FAIL [" + name + "]: len expected " + intToStr(le) + ", got " + intToStr(la));
+        exit(1)
+    } else checkRawBytesIdx(name, expected, actual, 0, le)
+}
+
+def fillByteRange(buf: RawBytes, i: Int, n: Int, val: Int): Void =
+    if (i >= n) ()
+    else {
+        rawSet(buf, i, val);
+        fillByteRange(buf, i + 1, n, val)
+    }
+
+def fillSeq256(buf: RawBytes, i: Int): Void =
+    if (i >= 256) ()
+    else {
+        rawSet(buf, i, i);
+        fillSeq256(buf, i + 1)
+    }
+
+def assertRawErr(name: String, res: Result RawBytes String): Void =
+    match res {
+        Ok(_) -> {
+            eprintLn("FAIL [" + name + "]: expected Err, got Ok");
+            exit(1)
+        },
+        Err(_) -> (),
+    }
+
+def isValidB64Ascii(b: Int, urlSafe: Bool): Bool =
+    (b >= 65 && b <= 90)
+    || (b >= 97 && b <= 122)
+    || (b >= 48 && b <= 57)
+    || (if (urlSafe) (b == 45 || b == 95) else (b == 43 || b == 47))
+
+def checkSimdRoundtripLengths(len: Int, maxLen: Int): Void =
+    if (len > maxLen) ()
+    else {
+        let raw = bytesZeroed(len);
+        fillPattern(raw, 0, len, len * 7 + 13);
+        let legacy = rawBytesToLegacy(raw);
+
+        // Standard Base64 (Bytes)
+        let enc = base64EncodeRaw(raw);
+        let expectedStd = base64EncodeBytes(legacy);
+        assertEq("simd_std_enc_" + intToStr(len), expectedStd, rawToString(enc));
+        match base64DecodeRaw(enc) {
+            Ok(dec) -> assertRawBytesEq("simd_std_dec_" + intToStr(len), raw, dec),
+            Err(e) -> {
+                eprintLn("FAIL [simd_std_dec_" + intToStr(len) + "]: " + e);
+                exit(1)
+            },
+        };
+
+        // Standard Base64 (ImmBytes)
+        let imm: ImmBytes = bytesToImm(raw);
+        let encImm = base64EncodeImm(imm);
+        assertRawBytesEq("simd_imm_enc_" + intToStr(len), enc, encImm);
+        match base64DecodeImm(bytesToImm(encImm)) {
+            Ok(decImm) -> assertRawBytesEq("simd_imm_dec_" + intToStr(len), raw, decImm),
+            Err(e) -> {
+                eprintLn("FAIL [simd_imm_dec_" + intToStr(len) + "]: " + e);
+                exit(1)
+            },
+        };
+
+        // URL-safe Base64 (padded & unpadded)
+        let encUrlPad = base64UrlEncodeRaw(raw, true);
+        assertEq("simd_url_pad_enc_" + intToStr(len), base64UrlEncodeBytes(legacy), rawToString(encUrlPad));
+        match base64UrlDecodeRaw(encUrlPad) {
+            Ok(decUp) -> assertRawBytesEq("simd_url_pad_dec_" + intToStr(len), raw, decUp),
+            Err(e) -> {
+                eprintLn("FAIL [simd_url_pad_dec_" + intToStr(len) + "]: " + e);
+                exit(1)
+            },
+        };
+
+        let encUrlNoPad = base64UrlEncodeRaw(raw, false);
+        assertEq("simd_url_nopad_enc_" + intToStr(len), base64UrlEncodeBytesNoPad(legacy), rawToString(encUrlNoPad));
+        match base64UrlDecodeRaw(encUrlNoPad) {
+            Ok(decUn) -> assertRawBytesEq("simd_url_nopad_dec_" + intToStr(len), raw, decUn),
+            Err(e) -> {
+                eprintLn("FAIL [simd_url_nopad_dec_" + intToStr(len) + "]: " + e);
+                exit(1)
+            },
+        };
+
+        checkSimdRoundtripLengths(len + 1, maxLen)
+    }
+
+def checkAllInvalidBytesInBlock(blockLen: Int, pos: Int, b: Int, urlSafe: Bool): Void =
+    if (b >= 256) ()
+    else {
+        let buf = bytesZeroed(blockLen);
+        fillByteRange(buf, 0, blockLen, 65);
+        rawSet(buf, pos, b);
+        let res =
+            if (urlSafe) base64UrlDecodeRaw(buf)
+            else base64DecodeRaw(buf);
+        if (isValidB64Ascii(b, urlSafe)) {
+            match res {
+                Ok(_) -> (),
+                Err(e) -> {
+                    eprintLn("FAIL [valid_byte_" + intToStr(b) + "]: " + e);
+                    exit(1)
+                },
+            }
+        } else {
+            assertRawErr("invalid_byte_" + intToStr(b) + "_pos_" + intToStr(pos), res)
+        };
+        checkAllInvalidBytesInBlock(blockLen, pos, b + 1, urlSafe)
+    }
+
+def checkInvalidEveryLaneRange(blockLen: Int, lane: Int, endLane: Int, badByte: Int, urlSafe: Bool): Void =
+    if (lane >= endLane) ()
+    else {
+        let buf = bytesZeroed(blockLen);
+        fillByteRange(buf, 0, blockLen, 65);
+        rawSet(buf, lane, badByte);
+        if (urlSafe) {
+            assertRawErr("url_lane_" + intToStr(lane), base64UrlDecodeRaw(buf))
+        } else {
+            assertRawErr("std_lane_" + intToStr(lane), base64DecodeRaw(buf));
+            assertRawErr("imm_lane_" + intToStr(lane), base64DecodeImm(bytesToImm(buf)))
+        };
+        checkInvalidEveryLaneRange(blockLen, lane + 1, endLane, badByte, urlSafe)
+    }
+
+def checkInvalidEveryLane(blockLen: Int, lane: Int, badByte: Int, urlSafe: Bool): Void =
+    checkInvalidEveryLaneRange(blockLen, lane, blockLen, badByte, urlSafe)
+
+def testSimdBase64AndSha256(): Void = {
+    // 9. RFC 4648 Section 10 test vectors on Raw & Imm APIs
+    assertEq("raw_b64_0", "", rawToString(base64EncodeRaw(rawFromString(""))));
+    assertEq("raw_b64_1", "Zg==", rawToString(base64EncodeRaw(rawFromString("f"))));
+    assertEq("raw_b64_2", "Zm8=", rawToString(base64EncodeRaw(rawFromString("fo"))));
+    assertEq("raw_b64_3", "Zm9v", rawToString(base64EncodeRaw(rawFromString("foo"))));
+    assertEq("raw_b64_4", "Zm9vYg==", rawToString(base64EncodeRaw(rawFromString("foob"))));
+    assertEq("raw_b64_5", "Zm9vYmE=", rawToString(base64EncodeRaw(rawFromString("fooba"))));
+    assertEq("raw_b64_6", "Zm9vYmFy", rawToString(base64EncodeRaw(rawFromString("foobar"))));
+
+    assertEq("raw_dec_0", "", match base64DecodeRaw(rawFromString("")) { Ok(b) -> rawToString(b), Err(e) -> "ERR:" + e });
+    assertEq("raw_dec_1", "f", match base64DecodeRaw(rawFromString("Zg==")) { Ok(b) -> rawToString(b), Err(e) -> "ERR:" + e });
+    assertEq("raw_dec_2", "fo", match base64DecodeRaw(rawFromString("Zm8=")) { Ok(b) -> rawToString(b), Err(e) -> "ERR:" + e });
+    assertEq("raw_dec_3", "foo", match base64DecodeRaw(rawFromString("Zm9v")) { Ok(b) -> rawToString(b), Err(e) -> "ERR:" + e });
+    assertEq("raw_dec_4", "foob", match base64DecodeRaw(rawFromString("Zm9vYg==")) { Ok(b) -> rawToString(b), Err(e) -> "ERR:" + e });
+    assertEq("raw_dec_5", "fooba", match base64DecodeRaw(rawFromString("Zm9vYmE=")) { Ok(b) -> rawToString(b), Err(e) -> "ERR:" + e });
+    assertEq("raw_dec_6", "foobar", match base64DecodeRaw(rawFromString("Zm9vYmFy")) { Ok(b) -> rawToString(b), Err(e) -> "ERR:" + e });
+
+    // All 256 byte values (0x00..0xFF)
+    let all256 = bytesZeroed(256);
+    fillSeq256(all256, 0);
+    let enc256 = base64EncodeRaw(all256);
+    assertEq("raw_all256_enc", base64EncodeBytes(rawBytesToLegacy(all256)), rawToString(enc256));
+    match base64DecodeRaw(enc256) {
+        Ok(dec256) -> assertRawBytesEq("raw_all256_dec", all256, dec256),
+        Err(e) -> {
+            eprintLn("FAIL [raw_all256_dec]: " + e);
+            exit(1)
+        },
+    };
+    let enc256Imm = base64EncodeImm(bytesToImm(all256));
+    assertRawBytesEq("imm_all256_enc", enc256, enc256Imm);
+    match base64DecodeImm(bytesToImm(enc256Imm)) {
+        Ok(dec256Imm) -> assertRawBytesEq("imm_all256_dec", all256, dec256Imm),
+        Err(e) -> {
+            eprintLn("FAIL [imm_all256_dec]: " + e);
+            exit(1)
+        },
+    };
+
+    // Exhaustive lengths 0..220 (covers scalar tail, 12B/16B SIMD, 192B/128B bulk SIMD, and all rem=0,1,2)
+    checkSimdRoundtripLengths(0, 220);
+
+    // Exhaustive 256-byte validation matrix in 128-byte bulk SIMD block, 24-byte 16B SIMD block, and 4-byte scalar tail
+    checkAllInvalidBytesInBlock(128, 7, 0, false);
+    checkAllInvalidBytesInBlock(128, 7, 0, true);
+    checkAllInvalidBytesInBlock(24, 5, 0, false);
+    checkAllInvalidBytesInBlock(24, 5, 0, true);
+    checkAllInvalidBytesInBlock(4, 2, 0, false);
+    checkAllInvalidBytesInBlock(4, 2, 0, true);
+
+    // Invalid character at EVERY lane 0..15 in 16B SIMD block and 0..127 in 128B bulk SIMD block
+    checkInvalidEveryLane(24, 0, 33, false); // '!'
+    checkInvalidEveryLane(24, 0, 45, false); // '-' invalid in standard
+    checkInvalidEveryLane(24, 0, 43, true); // '+' invalid in URL-safe
+    checkInvalidEveryLane(24, 0, 47, true); // '/' invalid in URL-safe
+    checkInvalidEveryLane(24, 0, 127, true); // DEL 0x7F invalid in URL-safe
+    checkInvalidEveryLaneRange(128, 0, 127, 61, false); // '=' at any non-final lane 0..126 is invalid
+    checkInvalidEveryLane(128, 0, 128, false); // high bit 0x80 invalid at every lane 0..127
+
+    // Non-canonical trailing bits, bad padding, bad lengths
+    assertRawErr("raw_bad_len_1", base64DecodeRaw(rawFromString("A")));
+    assertRawErr("raw_bad_len_2", base64DecodeRaw(rawFromString("Zg")));
+    assertRawErr("raw_bad_len_3", base64DecodeRaw(rawFromString("Zg=")));
+    assertRawErr("raw_bad_pad_4", base64DecodeRaw(rawFromString("====")));
+    assertRawErr("raw_bad_pad_3", base64DecodeRaw(rawFromString("A===")));
+    assertRawErr("raw_mid_pad", base64DecodeRaw(rawFromString("Zg==Zg==")));
+    assertRawErr("raw_noncanon_2", base64DecodeRaw(rawFromString("Zh==")));
+    assertRawErr("raw_noncanon_3", base64DecodeRaw(rawFromString("Zm9=")));
+    assertRawErr("imm_noncanon_2", base64DecodeImm(bytesToImm(rawFromString("Zh=="))));
+    assertRawErr("imm_noncanon_3", base64DecodeImm(bytesToImm(rawFromString("Zm9="))));
+    assertRawErr("url_bad_len_1", base64UrlDecodeRaw(rawFromString("A")));
+    assertRawErr("url_bad_len_5", base64UrlDecodeRaw(rawFromString("AAAAA")));
+    assertRawErr("url_bad_pad_3", base64UrlDecodeRaw(rawFromString("Zg=")));
+    assertRawErr("url_bad_pad_2", base64UrlDecodeRaw(rawFromString("==")));
+    assertRawErr("url_noncanon_2", base64UrlDecodeRaw(rawFromString("Zh")));
+    assertRawErr("url_noncanon_3", base64UrlDecodeRaw(rawFromString("Zm9")));
+
+    // Non-canonical trailing bits after a 128-byte SIMD prefix
+    let bigNonCanon = bytesZeroed(132);
+    fillByteRange(bigNonCanon, 0, 128, 65);
+    rawSet(bigNonCanon, 128, 90); // 'Z'
+    rawSet(bigNonCanon, 129, 104); // 'h' (non-canonical low 4 bits)
+    rawSet(bigNonCanon, 130, 61); // '='
+    rawSet(bigNonCanon, 131, 61); // '='
+    assertRawErr("raw_big_noncanon_2", base64DecodeRaw(bigNonCanon));
+    assertRawErr("imm_big_noncanon_2", base64DecodeImm(bytesToImm(bigNonCanon)));
+
+    // 10. Zero-copy SHA-256 on std.bytes.Bytes and std.bytes.ImmBytes
+    assertEq("sha256_raw_empty", sha256Hex(""), sha256HexRaw(rawFromString("")));
+    assertEq("sha256_raw_abc", sha256Hex("abc"), sha256HexRaw(rawFromString("abc")));
+    assertEq("sha256_raw_all256", sha256HexBytes(rawBytesToLegacy(all256)), sha256HexRaw(all256));
+    assertEq("sha256_imm_empty", sha256Hex(""), sha256HexImm(bytesToImm(rawFromString(""))));
+    assertEq("sha256_imm_abc", sha256Hex("abc"), sha256HexImm(bytesToImm(rawFromString("abc"))));
+    assertEq("sha256_imm_all256", sha256HexBytes(rawBytesToLegacy(all256)), sha256HexImm(bytesToImm(all256)))
+}
 
 def main(): Void = {
     // 1. SHA-256 (FIPS 180-4 vectors) — note "abc" digest contains a 0x00 byte!
@@ -124,6 +393,8 @@ def main(): Void = {
     assertEq("neg_bytes_sha256", sha256Hex(""), sha256HexBytes(negBytes));
     assertEq("neg_bytes_hmac", hmacSha256Hex("", ""), hmacSha256HexBytes(negBytes, negBytes));
     assertEq("neg_bytes_b64", "", base64EncodeBytes(negBytes));
+
+    testSimdBase64AndSha256();
 
     printLn("crypto: all tests passed")
 }

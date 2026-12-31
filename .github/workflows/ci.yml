@@ -75,7 +75,7 @@ jobs:
           sidra verify
           sidra doc crypto >/dev/null
           sidra test
-          sidra --src-root src --target js -o /tmp/crypto_spec.mjs tests/spec.sdr
+          sidra --pkg crypto=src --dep crypto=crypto --target js -o /tmp/crypto_spec.mjs tests/spec.sdr
           node /tmp/crypto_spec.mjs
-          sidra --src-root src --target wasm-gc -o /tmp/crypto_spec.wasm tests/spec.sdr
+          sidra --pkg crypto=src --dep crypto=crypto --target wasm-gc -o /tmp/crypto_spec.wasm tests/spec.sdr
           test -s /tmp/crypto_spec.wasm

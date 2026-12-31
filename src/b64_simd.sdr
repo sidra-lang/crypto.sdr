@@ -1,0 +1,1057 @@
+// Pure-Sidra SIMD-accelerated Base64 / Base64URL & binary SHA-256 (`crypto.b64_simd`).
+// Operates directly on `std.bytes.Bytes` and `std.bytes.ImmBytes` using the Muła-Lemire
+// vectorized Base64 algorithm over `std.simd` (`U8x16`, `U8x32`, `U16x8`, `U32x4`) with
+// Z3-verified length, loop-bound, and canonical trailing-bit kernels.
+// Zero `Cell`, zero `while` (self-TCO recursion), zero `unsafe`, zero raw `Ptr`, zero C FFI.
+
+use std.bytes.{
+    Bytes, ImmBytes,
+    bytesZeroed, bytesLen, bytesGet, bytesSet,
+    immBytesLen, immBytesGet,
+}
+use std.result.{Result, Ok, Err}
+use std.sha256.{sha256HexBytes, sha256HexImmBytes}
+use std.simd.{
+    U8x16, U8x32, U16x8, U32x4,
+    splat, zero, maskRaw, select, anyNonZero, bitcastSimd,
+    swizzleZero, concatHalves, u8x16FromBytes, simdU8x16Shr4, simdU8x16LoNib,
+    simdLoadBytes, simdLoadBytes4x16, simdStoreBytes,
+    simdLoadImmBytes, simdLoadImmBytes4x16,
+    alignRightBytes16, shiftBytesRightZero16,
+    (-|), (>=~), (==~),
+}
+
+// ---------------------------------------------------------------------------
+// Z3-Verified Kernels (directly called by production hot paths)
+// ---------------------------------------------------------------------------
+
+/// Verified RFC 4648 encoded output length for `inLen` input bytes.
+pub verified def b64EncodedLen(inLen: Int, pad: Bool): Int
+    requires inLen >= 0 && inLen <= 3458764513820540924
+    ensures outLen ->
+    outLen >= 0
+    && outLen <= 4611686018427387903
+    && (inLen == 0 ==> outLen == 0)
+    && (pad ==> (outLen % 4 == 0 && outLen == ((inLen + 2) / 3) * 4))
+    && (!pad ==> (
+        ((inLen % 3 == 0) ==> outLen == (inLen / 3) * 4)
+        && ((inLen % 3 == 1) ==> outLen == (inLen / 3) * 4 + 2)
+        && ((inLen % 3 == 2) ==> outLen == (inLen / 3) * 4 + 3)
+    ))
+    && (outLen >= (inLen / 3) * 4)
+    = {
+        let full = (inLen / 3) * 4;
+        let rem = inLen % 3;
+        if (rem == 0) full
+        else if (pad) full + 4
+        else full + rem + 1
+    }
+
+/// Verified input limit for the 192B -> 256B bulk SIMD encode loop.
+/// Each iteration performs three exact 64-byte loads (`[inOff .. inOff + 191]`, zero wasted bytes)
+/// and eight 32-byte (`U8x32`) stores (`[(inOff / 3) * 4 .. +255]`, zero overlap).
+pub verified def b64EncodeSimd192Limit(inLen: Int): Int
+    requires inLen >= 0 && inLen <= 3458764513820540924
+    ensures lim ->
+    lim >= 0
+    && lim % 192 == 0
+    && lim <= inLen
+    && (lim / 3) * 4 <= b64EncodedLen(inLen, false)
+    && (inLen - lim >= 0 && inLen - lim < 192)
+    = (inLen / 192) * 192
+
+/// Verified input limit for the 12B -> 16B SIMD encode tail loop.
+/// Each iteration at `inOff` (`0 <= inOff < lim`, `inOff % 12 == 0`) loads 16 bytes
+/// (`[inOff .. inOff + 15]`) and stores 16 output bytes (`[(inOff / 3) * 4 .. +15]`).
+pub verified def b64EncodeSimd12Limit(inLen: Int): Int
+    requires inLen >= 0 && inLen <= 3458764513820540924
+    ensures lim ->
+    lim >= 0
+    && lim % 12 == 0
+    && lim <= inLen
+    && (lim > 0 ==> (lim - 12 + 16 <= inLen && (lim / 3) * 4 <= b64EncodedLen(inLen, false)))
+    && (inLen < 16 ==> lim == 0)
+    && (inLen >= 16 ==> (inLen - lim >= 4 && inLen - lim < 16))
+    =
+    if (inLen < 16) 0
+    else (((inLen - 16) / 12) + 1) * 12
+
+/// Verified RFC 4648 decode input length & padding layout validity predicate.
+pub verified def b64DecodeLayoutValid(inLen: Int, padCount: Int, allowUnpadded: Bool): Bool
+    requires inLen >= 0 && 0 <= padCount && padCount <= 2 && padCount <= inLen
+    ensures ok ->
+    (inLen == 0 ==> ok)
+    && (ok ==> ((inLen - padCount) % 4 != 1))
+    && ((!allowUnpadded && ok) ==> (inLen % 4 == 0))
+    && ((padCount > 0 && ok) ==> (inLen % 4 == 0))
+    =
+    if (inLen == 0) true
+    else if (!allowUnpadded) (inLen % 4 == 0)
+    else if (padCount > 0) (inLen % 4 == 0)
+    else ((inLen - padCount) % 4 != 1)
+
+/// Verified exact decoded byte length for validated unpadded `dataLen` (`dataLen % 4 != 1`).
+pub verified def b64DecodedLen(dataLen: Int): Int
+    requires dataLen >= 0 && dataLen <= 4611686018427387903 && (dataLen % 4) != 1
+    ensures outLen ->
+    outLen >= 0
+    && outLen <= dataLen
+    && ((dataLen % 4 == 0) ==> outLen == (dataLen / 4) * 3)
+    && ((dataLen % 4 == 2) ==> outLen == (dataLen / 4) * 3 + 1)
+    && ((dataLen % 4 == 3) ==> outLen == (dataLen / 4) * 3 + 2)
+    = {
+        let full = (dataLen / 4) * 3;
+        let rem = dataLen % 4;
+        if (rem == 0) full else full + rem - 1
+    }
+
+/// Verified input limit for the 128B -> 96B bulk non-overlapping SIMD decode loop.
+/// Each iteration performs two 64-byte loads (`[inOff .. inOff + 127]`) and three 32-byte (`U8x32`)
+/// non-overlapping stores (`[outOff .. outOff + 95]`).
+pub verified def b64DecodeSimd128Limit(dataLen: Int, outLen: Int): Int
+    requires dataLen >= 0 && dataLen <= 4611686018427387903 && (dataLen % 4) != 1
+    requires outLen == b64DecodedLen(dataLen)
+    ensures lim ->
+    lim >= 0
+    && lim <= dataLen
+    && lim % 128 == 0
+    && (lim / 4) * 3 <= outLen
+    && (dataLen - lim >= 0 && dataLen - lim < 128)
+    = (dataLen / 128) * 128
+
+/// Verified input limit for the 16B -> 12B SIMD decode tail loop.
+/// Each iteration reads `[inOff .. inOff + 15]` and stores 16 bytes `[outOff .. outOff + 15]`
+/// safely within `outLen` (zero overshoot past `outLen`).
+pub verified def b64DecodeSimd16Limit(dataLen: Int, outLen: Int): Int
+    requires dataLen >= 0 && dataLen <= 4611686018427387903 && (dataLen % 4) != 1
+    requires outLen == b64DecodedLen(dataLen)
+    ensures lim ->
+    lim >= 0
+    && lim <= dataLen
+    && lim % 16 == 0
+    && (lim > 0 ==> (((lim - 16) / 4) * 3 + 16 <= outLen))
+    && (outLen < 16 ==> lim == 0)
+    =
+    if (outLen < 16) 0
+    else {
+        let maxByOut = ((outLen - 4) / 12) * 16;
+        let maxByIn = (dataLen / 16) * 16;
+        if (maxByOut < maxByIn) maxByOut else maxByIn
+    }
+
+/// Verified RFC 4648 Section 3.5 canonical trailing-bit predicate for a 2-char final quantum (`rem == 2`):
+/// the low 4 bits of the second 6-bit symbol `v1` must be zero.
+pub verified def b64Tail2Canonical(v1: Int): Bool
+    requires 0 <= v1 && v1 <= 63
+    ensures ok -> (ok <==> ((v1 & 15) == 0)) && (ok ==> (v1 == 0 || v1 == 16 || v1 == 32 || v1 == 48))
+= (v1 & 15) == 0
+
+/// Verified RFC 4648 Section 3.5 canonical trailing-bit predicate for a 3-char final quantum (`rem == 3`):
+/// the low 2 bits of the third 6-bit symbol `v2` must be zero.
+pub verified def b64Tail3Canonical(v2: Int): Bool
+    requires 0 <= v2 && v2 <= 63
+    ensures ok -> ok <==> ((v2 & 3) == 0)
+= (v2 & 3) == 0
+
+/// Verified scalar Base64 / Base64URL alphabet lookup (`0..63 -> ASCII byte`).
+verified def b64EncodeDigit(idx: Int, urlSafe: Bool): Int
+    requires 0 <= idx && idx < 64
+    ensures b -> b >= 43 && b <= 122
+=
+    if (idx < 26) 65 + idx
+    else if (idx < 52) 97 + (idx - 26)
+    else if (idx < 62) 48 + (idx - 52)
+    else if (idx == 62) (if (urlSafe) 45 else 43)
+    else (if (urlSafe) 95 else 47)
+
+/// Verified scalar Base64 / Base64URL character decoder (`ASCII byte -> 0..63` or `-1`).
+verified def b64DecodeChar(b: Int, urlSafe: Bool): Int
+    ensures v -> v >= -1 && v <= 63
+=
+    if (b >= 65 && b <= 90) b - 65
+    else if (b >= 97 && b <= 122) b - 97 + 26
+    else if (b >= 48 && b <= 57) b - 48 + 52
+    else if (urlSafe && b == 45) 62
+    else if (urlSafe && b == 95) 63
+    else if (!urlSafe && b == 43) 62
+    else if (!urlSafe && b == 47) 63
+    else -1
+
+// ---------------------------------------------------------------------------
+// Muła-Lemire SIMD Encode Kernel (12B -> 16B & 192B -> 256B)
+// ---------------------------------------------------------------------------
+
+def encShufMask(): U8x16 =
+    u8x16FromBytes(1, 0, 2, 1, 4, 3, 5, 4, 7, 6, 8, 7, 10, 9, 11, 10)
+
+def encMask0(): U16x8 =
+    bitcastSimd(u8x16FromBytes(0, 252, 192, 15, 0, 252, 192, 15, 0, 252, 192, 15, 0, 252, 192, 15))
+
+def encMul0(): U16x8 =
+    bitcastSimd(u8x16FromBytes(1, 0, 16, 0, 1, 0, 16, 0, 1, 0, 16, 0, 1, 0, 16, 0))
+
+def encMask2(): U16x8 =
+    bitcastSimd(u8x16FromBytes(240, 3, 63, 0, 240, 3, 63, 0, 240, 3, 63, 0, 240, 3, 63, 0))
+
+def encMul2(): U16x8 =
+    bitcastSimd(u8x16FromBytes(16, 0, 0, 1, 16, 0, 0, 1, 16, 0, 0, 1, 16, 0, 0, 1))
+
+def encLut(urlSafe: Bool): U8x16 =
+    if (urlSafe)
+        u8x16FromBytes(65, 71, 252, 252, 252, 252, 252, 252, 252, 252, 252, 252, 239, 32, 0, 0)
+    else
+        u8x16FromBytes(65, 71, 252, 252, 252, 252, 252, 252, 252, 252, 252, 252, 237, 240, 0, 0)
+
+def encodeVec12(
+    v: U8x16,
+    shuf: U8x16,
+    m0: U16x8,
+    mul0: U16x8,
+    m2: U16x8,
+    mul2: U16x8,
+    lut: U8x16,
+    v51: U8x16,
+    v26: U8x16,
+): U8x16 = {
+    let w16: U16x8 = bitcastSimd(swizzleZero(v, shuf));
+    let t0 = ((w16 & m0) * mul0) >>> 10;
+    let t2 = (w16 & m2) * mul2;
+    let indices: U8x16 = bitcastSimd(t0 | t2);
+    let key = (indices -| v51) - maskRaw(indices >=~ v26);
+    indices + swizzleZero(lut, key)
+}
+
+def encode48To2x32(
+    v0: U8x16,
+    v1: U8x16,
+    v2: U8x16,
+    shuf: U8x16,
+    m0: U16x8,
+    mul0: U16x8,
+    m2: U16x8,
+    mul2: U16x8,
+    lut: U8x16,
+    v51: U8x16,
+    v26: U8x16,
+): (U8x32, U8x32) = {
+    let b1 = alignRightBytes16(v1, v0, 4);
+    let b2 = alignRightBytes16(v2, v1, 8);
+    let b3 = shiftBytesRightZero16(v2, 4);
+    let e0 = encodeVec12(v0, shuf, m0, mul0, m2, mul2, lut, v51, v26);
+    let e1 = encodeVec12(b1, shuf, m0, mul0, m2, mul2, lut, v51, v26);
+    let e2 = encodeVec12(b2, shuf, m0, mul0, m2, mul2, lut, v51, v26);
+    let e3 = encodeVec12(b3, shuf, m0, mul0, m2, mul2, lut, v51, v26);
+    (concatHalves(e0, e1), concatHalves(e2, e3))
+}
+
+def encodeBytesStep192(
+    input: Bytes,
+    out: Bytes,
+    inOff: Int,
+    outOff: Int,
+    shuf: U8x16,
+    m0: U16x8,
+    mul0: U16x8,
+    m2: U16x8,
+    mul2: U16x8,
+    lut: U8x16,
+    v51: U8x16,
+    v26: U8x16,
+): Void = {
+    let (a0, a1, a2, a3) = simdLoadBytes4x16(input, inOff);
+    let (q0, q1) = encode48To2x32(a0, a1, a2, shuf, m0, mul0, m2, mul2, lut, v51, v26);
+    simdStoreBytes(out, outOff, q0);
+    simdStoreBytes(out, outOff + 32, q1);
+    let (a4, a5, a6, a7) = simdLoadBytes4x16(input, inOff + 64);
+    let (q2, q3) = encode48To2x32(a3, a4, a5, shuf, m0, mul0, m2, mul2, lut, v51, v26);
+    simdStoreBytes(out, outOff + 64, q2);
+    simdStoreBytes(out, outOff + 96, q3);
+    let (a8, a9, a10, a11) = simdLoadBytes4x16(input, inOff + 128);
+    let (q4, q5) = encode48To2x32(a6, a7, a8, shuf, m0, mul0, m2, mul2, lut, v51, v26);
+    let (q6, q7) = encode48To2x32(a9, a10, a11, shuf, m0, mul0, m2, mul2, lut, v51, v26);
+    simdStoreBytes(out, outOff + 128, q4);
+    simdStoreBytes(out, outOff + 160, q5);
+    simdStoreBytes(out, outOff + 192, q6);
+    simdStoreBytes(out, outOff + 224, q7)
+}
+
+def encodeBytesLoop192(
+    input: Bytes,
+    out: Bytes,
+    inOff: Int,
+    outOff: Int,
+    lim192: Int,
+    shuf: U8x16,
+    m0: U16x8,
+    mul0: U16x8,
+    m2: U16x8,
+    mul2: U16x8,
+    lut: U8x16,
+    v51: U8x16,
+    v26: U8x16,
+): Void =
+    if (inOff >= lim192) ()
+    else {
+        encodeBytesStep192(input, out, inOff, outOff, shuf, m0, mul0, m2, mul2, lut, v51, v26);
+        encodeBytesLoop192(input, out, inOff + 192, outOff + 256, lim192, shuf, m0, mul0, m2, mul2, lut, v51, v26)
+    }
+
+def encodeBytesStep12(
+    input: Bytes,
+    out: Bytes,
+    inOff: Int,
+    outOff: Int,
+    shuf: U8x16,
+    m0: U16x8,
+    mul0: U16x8,
+    m2: U16x8,
+    mul2: U16x8,
+    lut: U8x16,
+    v51: U8x16,
+    v26: U8x16,
+): Void = {
+    let v: U8x16 = simdLoadBytes(input, inOff);
+    simdStoreBytes(out, outOff, encodeVec12(v, shuf, m0, mul0, m2, mul2, lut, v51, v26))
+}
+
+def encodeBytesLoop12(
+    input: Bytes,
+    out: Bytes,
+    inOff: Int,
+    outOff: Int,
+    lim12: Int,
+    shuf: U8x16,
+    m0: U16x8,
+    mul0: U16x8,
+    m2: U16x8,
+    mul2: U16x8,
+    lut: U8x16,
+    v51: U8x16,
+    v26: U8x16,
+): Void =
+    if (inOff >= lim12) ()
+    else {
+        encodeBytesStep12(input, out, inOff, outOff, shuf, m0, mul0, m2, mul2, lut, v51, v26);
+        encodeBytesLoop12(input, out, inOff + 12, outOff + 16, lim12, shuf, m0, mul0, m2, mul2, lut, v51, v26)
+    }
+
+def encodeBytesTail(input: Bytes, out: Bytes, inOff: Int, outOff: Int, inLen: Int, urlSafe: Bool, pad: Bool): Void =
+    if (inOff + 3 <= inLen) {
+        let b0 = bytesGet(input, inOff);
+        let b1 = bytesGet(input, inOff + 1);
+        let b2 = bytesGet(input, inOff + 2);
+        let triple = (b0 << 16) | (b1 << 8) | b2;
+        bytesSet(out, outOff, b64EncodeDigit((triple >>> 18) & 63, urlSafe));
+        bytesSet(out, outOff + 1, b64EncodeDigit((triple >>> 12) & 63, urlSafe));
+        bytesSet(out, outOff + 2, b64EncodeDigit((triple >>> 6) & 63, urlSafe));
+        bytesSet(out, outOff + 3, b64EncodeDigit(triple & 63, urlSafe));
+        encodeBytesTail(input, out, inOff + 3, outOff + 4, inLen, urlSafe, pad)
+    } else {
+        let rem = inLen - inOff;
+        if (rem == 1) {
+            let b0 = bytesGet(input, inOff);
+            bytesSet(out, outOff, b64EncodeDigit((b0 >>> 2) & 63, urlSafe));
+            bytesSet(out, outOff + 1, b64EncodeDigit((b0 & 3) << 4, urlSafe));
+            if (pad) {
+                bytesSet(out, outOff + 2, 61);
+                bytesSet(out, outOff + 3, 61)
+            } else ()
+        } else if (rem == 2) {
+            let b0 = bytesGet(input, inOff);
+            let b1 = bytesGet(input, inOff + 1);
+            bytesSet(out, outOff, b64EncodeDigit((b0 >>> 2) & 63, urlSafe));
+            bytesSet(out, outOff + 1, b64EncodeDigit(((b0 & 3) << 4) | ((b1 >>> 4) & 15), urlSafe));
+            bytesSet(out, outOff + 2, b64EncodeDigit((b1 & 15) << 2, urlSafe));
+            if (pad) bytesSet(out, outOff + 3, 61) else ()
+        } else ()
+    }
+
+def encodeBytesCore(input: Bytes, urlSafe: Bool, pad: Bool): Bytes = {
+    let inLen = bytesLen(input);
+    if (inLen == 0) bytesZeroed(0)
+    else {
+        let outLen = b64EncodedLen(inLen, pad);
+        let out = bytesZeroed(outLen);
+        let lim192 = b64EncodeSimd192Limit(inLen);
+        let lim12 = b64EncodeSimd12Limit(inLen);
+        let shuf = encShufMask();
+        let m0 = encMask0();
+        let mul0 = encMul0();
+        let m2 = encMask2();
+        let mul2 = encMul2();
+        let lut = encLut(urlSafe);
+        let v51: U8x16 = splat(51);
+        let v26: U8x16 = splat(26);
+        encodeBytesLoop192(input, out, 0, 0, lim192, shuf, m0, mul0, m2, mul2, lut, v51, v26);
+        let outOff192 = (lim192 / 3) * 4;
+        let nextIn = if (lim12 > lim192) lim12 else lim192;
+        encodeBytesLoop12(input, out, lim192, outOff192, lim12, shuf, m0, mul0, m2, mul2, lut, v51, v26);
+        let outOffTail = (nextIn / 3) * 4;
+        encodeBytesTail(input, out, nextIn, outOffTail, inLen, urlSafe, pad);
+        out
+    }
+}
+
+def encodeImmStep192(
+    input: ImmBytes,
+    out: Bytes,
+    inOff: Int,
+    outOff: Int,
+    shuf: U8x16,
+    m0: U16x8,
+    mul0: U16x8,
+    m2: U16x8,
+    mul2: U16x8,
+    lut: U8x16,
+    v51: U8x16,
+    v26: U8x16,
+): Void = {
+    let (a0, a1, a2, a3) = simdLoadImmBytes4x16(input, inOff);
+    let (q0, q1) = encode48To2x32(a0, a1, a2, shuf, m0, mul0, m2, mul2, lut, v51, v26);
+    simdStoreBytes(out, outOff, q0);
+    simdStoreBytes(out, outOff + 32, q1);
+    let (a4, a5, a6, a7) = simdLoadImmBytes4x16(input, inOff + 64);
+    let (q2, q3) = encode48To2x32(a3, a4, a5, shuf, m0, mul0, m2, mul2, lut, v51, v26);
+    simdStoreBytes(out, outOff + 64, q2);
+    simdStoreBytes(out, outOff + 96, q3);
+    let (a8, a9, a10, a11) = simdLoadImmBytes4x16(input, inOff + 128);
+    let (q4, q5) = encode48To2x32(a6, a7, a8, shuf, m0, mul0, m2, mul2, lut, v51, v26);
+    let (q6, q7) = encode48To2x32(a9, a10, a11, shuf, m0, mul0, m2, mul2, lut, v51, v26);
+    simdStoreBytes(out, outOff + 128, q4);
+    simdStoreBytes(out, outOff + 160, q5);
+    simdStoreBytes(out, outOff + 192, q6);
+    simdStoreBytes(out, outOff + 224, q7)
+}
+
+def encodeImmLoop192(
+    input: ImmBytes,
+    out: Bytes,
+    inOff: Int,
+    outOff: Int,
+    lim192: Int,
+    shuf: U8x16,
+    m0: U16x8,
+    mul0: U16x8,
+    m2: U16x8,
+    mul2: U16x8,
+    lut: U8x16,
+    v51: U8x16,
+    v26: U8x16,
+): Void =
+    if (inOff >= lim192) ()
+    else {
+        encodeImmStep192(input, out, inOff, outOff, shuf, m0, mul0, m2, mul2, lut, v51, v26);
+        encodeImmLoop192(input, out, inOff + 192, outOff + 256, lim192, shuf, m0, mul0, m2, mul2, lut, v51, v26)
+    }
+
+def encodeImmStep12(
+    input: ImmBytes,
+    out: Bytes,
+    inOff: Int,
+    outOff: Int,
+    shuf: U8x16,
+    m0: U16x8,
+    mul0: U16x8,
+    m2: U16x8,
+    mul2: U16x8,
+    lut: U8x16,
+    v51: U8x16,
+    v26: U8x16,
+): Void = {
+    let v: U8x16 = simdLoadImmBytes(input, inOff);
+    simdStoreBytes(out, outOff, encodeVec12(v, shuf, m0, mul0, m2, mul2, lut, v51, v26))
+}
+
+def encodeImmLoop12(
+    input: ImmBytes,
+    out: Bytes,
+    inOff: Int,
+    outOff: Int,
+    lim12: Int,
+    shuf: U8x16,
+    m0: U16x8,
+    mul0: U16x8,
+    m2: U16x8,
+    mul2: U16x8,
+    lut: U8x16,
+    v51: U8x16,
+    v26: U8x16,
+): Void =
+    if (inOff >= lim12) ()
+    else {
+        encodeImmStep12(input, out, inOff, outOff, shuf, m0, mul0, m2, mul2, lut, v51, v26);
+        encodeImmLoop12(input, out, inOff + 12, outOff + 16, lim12, shuf, m0, mul0, m2, mul2, lut, v51, v26)
+    }
+
+def encodeImmTail(input: ImmBytes, out: Bytes, inOff: Int, outOff: Int, inLen: Int, urlSafe: Bool, pad: Bool): Void =
+    if (inOff + 3 <= inLen) {
+        let b0 = immBytesGet(input, inOff);
+        let b1 = immBytesGet(input, inOff + 1);
+        let b2 = immBytesGet(input, inOff + 2);
+        let triple = (b0 << 16) | (b1 << 8) | b2;
+        bytesSet(out, outOff, b64EncodeDigit((triple >>> 18) & 63, urlSafe));
+        bytesSet(out, outOff + 1, b64EncodeDigit((triple >>> 12) & 63, urlSafe));
+        bytesSet(out, outOff + 2, b64EncodeDigit((triple >>> 6) & 63, urlSafe));
+        bytesSet(out, outOff + 3, b64EncodeDigit(triple & 63, urlSafe));
+        encodeImmTail(input, out, inOff + 3, outOff + 4, inLen, urlSafe, pad)
+    } else {
+        let rem = inLen - inOff;
+        if (rem == 1) {
+            let b0 = immBytesGet(input, inOff);
+            bytesSet(out, outOff, b64EncodeDigit((b0 >>> 2) & 63, urlSafe));
+            bytesSet(out, outOff + 1, b64EncodeDigit((b0 & 3) << 4, urlSafe));
+            if (pad) {
+                bytesSet(out, outOff + 2, 61);
+                bytesSet(out, outOff + 3, 61)
+            } else ()
+        } else if (rem == 2) {
+            let b0 = immBytesGet(input, inOff);
+            let b1 = immBytesGet(input, inOff + 1);
+            bytesSet(out, outOff, b64EncodeDigit((b0 >>> 2) & 63, urlSafe));
+            bytesSet(out, outOff + 1, b64EncodeDigit(((b0 & 3) << 4) | ((b1 >>> 4) & 15), urlSafe));
+            bytesSet(out, outOff + 2, b64EncodeDigit((b1 & 15) << 2, urlSafe));
+            if (pad) bytesSet(out, outOff + 3, 61) else ()
+        } else ()
+    }
+
+def encodeImmCore(input: ImmBytes, urlSafe: Bool, pad: Bool): Bytes = {
+    let inLen = immBytesLen(input);
+    if (inLen == 0) bytesZeroed(0)
+    else {
+        let outLen = b64EncodedLen(inLen, pad);
+        let out = bytesZeroed(outLen);
+        let lim192 = b64EncodeSimd192Limit(inLen);
+        let lim12 = b64EncodeSimd12Limit(inLen);
+        let shuf = encShufMask();
+        let m0 = encMask0();
+        let mul0 = encMul0();
+        let m2 = encMask2();
+        let mul2 = encMul2();
+        let lut = encLut(urlSafe);
+        let v51: U8x16 = splat(51);
+        let v26: U8x16 = splat(26);
+        encodeImmLoop192(input, out, 0, 0, lim192, shuf, m0, mul0, m2, mul2, lut, v51, v26);
+        let outOff192 = (lim192 / 3) * 4;
+        let nextIn = if (lim12 > lim192) lim12 else lim192;
+        encodeImmLoop12(input, out, lim192, outOff192, lim12, shuf, m0, mul0, m2, mul2, lut, v51, v26);
+        let outOffTail = (nextIn / 3) * 4;
+        encodeImmTail(input, out, nextIn, outOffTail, inLen, urlSafe, pad);
+        out
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Muła-Lemire SIMD Decode Kernel (16B -> 12B & 128B -> 96B)
+// ---------------------------------------------------------------------------
+
+def decLutLo(urlSafe: Bool): U8x16 =
+    if (urlSafe)
+        u8x16FromBytes(19, 17, 17, 17, 17, 17, 17, 17, 17, 17, 21, 61, 61, 60, 61, 53)
+    else
+        u8x16FromBytes(19, 17, 17, 17, 17, 17, 17, 17, 17, 17, 21, 28, 29, 29, 29, 28)
+
+def decLutHi(urlSafe: Bool): U8x16 =
+    if (urlSafe)
+        u8x16FromBytes(16, 16, 1, 4, 2, 8, 2, 32, 16, 16, 16, 16, 16, 16, 16, 16)
+    else
+        u8x16FromBytes(16, 16, 1, 4, 2, 8, 2, 8, 16, 16, 16, 16, 16, 16, 16, 16)
+
+def decLutRoll(urlSafe: Bool): U8x16 =
+    if (urlSafe)
+        u8x16FromBytes(0, 224, 17, 4, 191, 191, 185, 185, 0, 0, 0, 0, 0, 0, 0, 0)
+    else
+        u8x16FromBytes(0, 16, 19, 4, 191, 191, 185, 185, 0, 0, 0, 0, 0, 0, 0, 0)
+
+def decPackShufLo(): U8x16 =
+    u8x16FromBytes(2, 1, 0, 6, 5, 4, 10, 9, 8, 14, 13, 12, 16, 16, 16, 16)
+
+def decPackShufHi(): U8x16 =
+    u8x16FromBytes(16, 16, 16, 16, 2, 1, 0, 6, 5, 4, 10, 9, 8, 14, 13, 12)
+
+def decodeVec16Raw(
+    v: U8x16,
+    lutLo: U8x16,
+    lutHi: U8x16,
+    lutRoll: U8x16,
+    specialVec: U8x16,
+    oneVec: U8x16,
+    mask255: U16x8,
+    mask65535: U32x4,
+): (U8x16, U8x16) = {
+    let hi = simdU8x16Shr4(v);
+    let lo = simdU8x16LoNib(v);
+    let err = swizzleZero(lutLo, lo) & swizzleZero(lutHi, hi);
+    let rollIdx = select(v ==~ specialVec, oneVec, hi);
+    let vals = v + swizzleZero(lutRoll, rollIdx);
+    let h16: U16x8 = bitcastSimd(vals);
+    let m16 = ((h16 & mask255) << 6) | (h16 >>> 8);
+    let m32: U32x4 = bitcastSimd(m16);
+    let merged = ((m32 & mask65535) << 12) | (m32 >>> 16);
+    let mergedBytes: U8x16 = bitcastSimd(merged);
+    (mergedBytes, err)
+}
+
+def decode64To3x16(
+    v0: U8x16,
+    v1: U8x16,
+    v2: U8x16,
+    v3: U8x16,
+    lutLo: U8x16,
+    lutHi: U8x16,
+    lutRoll: U8x16,
+    specialVec: U8x16,
+    oneVec: U8x16,
+    zeroVec: U8x16,
+    mask255: U16x8,
+    mask65535: U32x4,
+    packLo: U8x16,
+    packHi: U8x16,
+): (U8x16, U8x16, U8x16, U8x16) = {
+    let (m0, e0) = decodeVec16Raw(v0, lutLo, lutHi, lutRoll, specialVec, oneVec, mask255, mask65535);
+    let (m1, e1) = decodeVec16Raw(v1, lutLo, lutHi, lutRoll, specialVec, oneVec, mask255, mask65535);
+    let (m2, e2) = decodeVec16Raw(v2, lutLo, lutHi, lutRoll, specialVec, oneVec, mask255, mask65535);
+    let (m3, e3) = decodeVec16Raw(v3, lutLo, lutHi, lutRoll, specialVec, oneVec, mask255, mask65535);
+    let p0 = swizzleZero(m0, packHi);
+    let p1 = swizzleZero(m1, packLo);
+    let p2 = swizzleZero(m2, packLo);
+    let p3 = swizzleZero(m3, packLo);
+    let o0 = alignRightBytes16(p1, p0, 12);
+    let p1Hi = alignRightBytes16(p1, zeroVec, 4);
+    let o1 = alignRightBytes16(p2, p1Hi, 8);
+    let p2Hi = alignRightBytes16(p2, zeroVec, 4);
+    let o2 = alignRightBytes16(p3, p2Hi, 4);
+    (o0, o1, o2, e0 | e1 | e2 | e3)
+}
+
+def decodeBytesStep128(
+    input: Bytes,
+    out: Bytes,
+    inOff: Int,
+    outOff: Int,
+    lutLo: U8x16,
+    lutHi: U8x16,
+    lutRoll: U8x16,
+    specialVec: U8x16,
+    oneVec: U8x16,
+    zeroVec: U8x16,
+    mask255: U16x8,
+    mask65535: U32x4,
+    packLo: U8x16,
+    packHi: U8x16,
+): U8x16 = {
+    let (v0, v1, v2, v3) = simdLoadBytes4x16(input, inOff);
+    let (o0, o1, o2, err0) = decode64To3x16(
+        v0, v1, v2, v3,
+        lutLo, lutHi, lutRoll, specialVec, oneVec, zeroVec, mask255, mask65535, packLo, packHi,
+    );
+    simdStoreBytes(out, outOff, concatHalves(o0, o1));
+    let (v4, v5, v6, v7) = simdLoadBytes4x16(input, inOff + 64);
+    let (o3, o4, o5, err1) = decode64To3x16(
+        v4, v5, v6, v7,
+        lutLo, lutHi, lutRoll, specialVec, oneVec, zeroVec, mask255, mask65535, packLo, packHi,
+    );
+    simdStoreBytes(out, outOff + 32, concatHalves(o2, o3));
+    simdStoreBytes(out, outOff + 64, concatHalves(o4, o5));
+    err0 | err1
+}
+
+def decodeBytesLoop128(
+    input: Bytes,
+    out: Bytes,
+    inOff: Int,
+    outOff: Int,
+    lim128: Int,
+    errAcc: U8x16,
+    lutLo: U8x16,
+    lutHi: U8x16,
+    lutRoll: U8x16,
+    specialVec: U8x16,
+    oneVec: U8x16,
+    zeroVec: U8x16,
+    mask255: U16x8,
+    mask65535: U32x4,
+    packLo: U8x16,
+    packHi: U8x16,
+): U8x16 =
+    if (inOff >= lim128) errAcc
+    else {
+        let e = decodeBytesStep128(
+            input, out, inOff, outOff,
+            lutLo, lutHi, lutRoll, specialVec, oneVec, zeroVec, mask255, mask65535, packLo, packHi,
+        );
+        decodeBytesLoop128(
+            input, out, inOff + 128, outOff + 96, lim128, errAcc | e,
+            lutLo, lutHi, lutRoll, specialVec, oneVec, zeroVec, mask255, mask65535, packLo, packHi,
+        )
+    }
+
+def decodeBytesStep16(
+    input: Bytes,
+    out: Bytes,
+    inOff: Int,
+    outOff: Int,
+    lutLo: U8x16,
+    lutHi: U8x16,
+    lutRoll: U8x16,
+    specialVec: U8x16,
+    oneVec: U8x16,
+    mask255: U16x8,
+    mask65535: U32x4,
+    packLo: U8x16,
+): U8x16 = {
+    let v: U8x16 = simdLoadBytes(input, inOff);
+    let (m, e) = decodeVec16Raw(v, lutLo, lutHi, lutRoll, specialVec, oneVec, mask255, mask65535);
+    simdStoreBytes(out, outOff, swizzleZero(m, packLo));
+    e
+}
+
+def decodeBytesLoop16(
+    input: Bytes,
+    out: Bytes,
+    inOff: Int,
+    outOff: Int,
+    lim16: Int,
+    errAcc: U8x16,
+    lutLo: U8x16,
+    lutHi: U8x16,
+    lutRoll: U8x16,
+    specialVec: U8x16,
+    oneVec: U8x16,
+    mask255: U16x8,
+    mask65535: U32x4,
+    packLo: U8x16,
+): U8x16 =
+    if (inOff >= lim16) errAcc
+    else {
+        let e = decodeBytesStep16(
+            input, out, inOff, outOff,
+            lutLo, lutHi, lutRoll, specialVec, oneVec, mask255, mask65535, packLo,
+        );
+        decodeBytesLoop16(
+            input, out, inOff + 16, outOff + 12, lim16, errAcc | e,
+            lutLo, lutHi, lutRoll, specialVec, oneVec, mask255, mask65535, packLo,
+        )
+    }
+
+def decodeBytesTail(input: Bytes, out: Bytes, inOff: Int, outOff: Int, dataLen: Int, urlSafe: Bool): Int =
+    if (inOff + 4 <= dataLen) {
+        let v0 = b64DecodeChar(bytesGet(input, inOff), urlSafe);
+        let v1 = b64DecodeChar(bytesGet(input, inOff + 1), urlSafe);
+        let v2 = b64DecodeChar(bytesGet(input, inOff + 2), urlSafe);
+        let v3 = b64DecodeChar(bytesGet(input, inOff + 3), urlSafe);
+        if (v0 < 0 || v1 < 0 || v2 < 0 || v3 < 0) 1
+        else {
+            let triple = (v0 << 18) | (v1 << 12) | (v2 << 6) | v3;
+            bytesSet(out, outOff, (triple >>> 16) & 255);
+            bytesSet(out, outOff + 1, (triple >>> 8) & 255);
+            bytesSet(out, outOff + 2, triple & 255);
+            decodeBytesTail(input, out, inOff + 4, outOff + 3, dataLen, urlSafe)
+        }
+    } else {
+        let rem = dataLen - inOff;
+        if (rem == 0) 0
+        else if (rem == 2) {
+            let v0 = b64DecodeChar(bytesGet(input, inOff), urlSafe);
+            let v1 = b64DecodeChar(bytesGet(input, inOff + 1), urlSafe);
+            if (v0 < 0 || v1 < 0) 1
+            else if (!b64Tail2Canonical(v1)) 2
+            else {
+                bytesSet(out, outOff, ((v0 << 2) | (v1 >>> 4)) & 255);
+                0
+            }
+        } else if (rem == 3) {
+            let v0 = b64DecodeChar(bytesGet(input, inOff), urlSafe);
+            let v1 = b64DecodeChar(bytesGet(input, inOff + 1), urlSafe);
+            let v2 = b64DecodeChar(bytesGet(input, inOff + 2), urlSafe);
+            if (v0 < 0 || v1 < 0 || v2 < 0) 1
+            else if (!b64Tail3Canonical(v2)) 2
+            else {
+                bytesSet(out, outOff, ((v0 << 2) | (v1 >>> 4)) & 255);
+                bytesSet(out, outOff + 1, (((v1 & 15) << 4) | (v2 >>> 2)) & 255);
+                0
+            }
+        } else 3
+    }
+
+def decodeBytesCore(input: Bytes, urlSafe: Bool, allowUnpadded: Bool): Result Bytes String = {
+    let n = bytesLen(input);
+    if (n == 0) Ok(bytesZeroed(0))
+    else {
+        let padCount =
+            if (bytesGet(input, n - 1) == 61) (if (n >= 2 && bytesGet(input, n - 2) == 61) 2 else 1)
+            else 0;
+        if (!b64DecodeLayoutValid(n, padCount, allowUnpadded)) {
+            Err("base64Decode: invalid input length")
+        } else {
+            let dataLen = n - padCount;
+            let outLen = b64DecodedLen(dataLen);
+            let out = bytesZeroed(outLen);
+            let lim128 = b64DecodeSimd128Limit(dataLen, outLen);
+            let lim16 = b64DecodeSimd16Limit(dataLen, outLen);
+            let lutLo = decLutLo(urlSafe);
+            let lutHi = decLutHi(urlSafe);
+            let lutRoll = decLutRoll(urlSafe);
+            let specialVec: U8x16 = splat(if (urlSafe) 95 else 47);
+            let oneVec: U8x16 = splat(1);
+            let zeroVec: U8x16 = zero();
+            let mask255: U16x8 = splat(255);
+            let mask65535: U32x4 = splat(65535);
+            let packLo = decPackShufLo();
+            let packHi = decPackShufHi();
+            let err128 = decodeBytesLoop128(
+                input, out, 0, 0, lim128, zeroVec,
+                lutLo, lutHi, lutRoll, specialVec, oneVec, zeroVec, mask255, mask65535, packLo, packHi,
+            );
+            let outOff128 = (lim128 / 4) * 3;
+            let nextIn = if (lim16 > lim128) lim16 else lim128;
+            let errSimd = decodeBytesLoop16(
+                input, out, lim128, outOff128, lim16, err128,
+                lutLo, lutHi, lutRoll, specialVec, oneVec, mask255, mask65535, packLo,
+            );
+            if (anyNonZero(errSimd)) {
+                Err("base64Decode: invalid character")
+            } else {
+                let tailOutOff = (nextIn / 4) * 3;
+                let ec = decodeBytesTail(input, out, nextIn, tailOutOff, dataLen, urlSafe);
+                if (ec == 1) Err("base64Decode: invalid character")
+                else if (ec == 2) Err("base64Decode: non-canonical trailing bits")
+                else if (ec == 3) Err("base64Decode: invalid trailing quantum")
+                else Ok(out)
+            }
+        }
+    }
+}
+
+def decodeImmStep128(
+    input: ImmBytes,
+    out: Bytes,
+    inOff: Int,
+    outOff: Int,
+    lutLo: U8x16,
+    lutHi: U8x16,
+    lutRoll: U8x16,
+    specialVec: U8x16,
+    oneVec: U8x16,
+    zeroVec: U8x16,
+    mask255: U16x8,
+    mask65535: U32x4,
+    packLo: U8x16,
+    packHi: U8x16,
+): U8x16 = {
+    let (v0, v1, v2, v3) = simdLoadImmBytes4x16(input, inOff);
+    let (o0, o1, o2, err0) = decode64To3x16(
+        v0, v1, v2, v3,
+        lutLo, lutHi, lutRoll, specialVec, oneVec, zeroVec, mask255, mask65535, packLo, packHi,
+    );
+    simdStoreBytes(out, outOff, concatHalves(o0, o1));
+    let (v4, v5, v6, v7) = simdLoadImmBytes4x16(input, inOff + 64);
+    let (o3, o4, o5, err1) = decode64To3x16(
+        v4, v5, v6, v7,
+        lutLo, lutHi, lutRoll, specialVec, oneVec, zeroVec, mask255, mask65535, packLo, packHi,
+    );
+    simdStoreBytes(out, outOff + 32, concatHalves(o2, o3));
+    simdStoreBytes(out, outOff + 64, concatHalves(o4, o5));
+    err0 | err1
+}
+
+def decodeImmLoop128(
+    input: ImmBytes,
+    out: Bytes,
+    inOff: Int,
+    outOff: Int,
+    lim128: Int,
+    errAcc: U8x16,
+    lutLo: U8x16,
+    lutHi: U8x16,
+    lutRoll: U8x16,
+    specialVec: U8x16,
+    oneVec: U8x16,
+    zeroVec: U8x16,
+    mask255: U16x8,
+    mask65535: U32x4,
+    packLo: U8x16,
+    packHi: U8x16,
+): U8x16 =
+    if (inOff >= lim128) errAcc
+    else {
+        let e = decodeImmStep128(
+            input, out, inOff, outOff,
+            lutLo, lutHi, lutRoll, specialVec, oneVec, zeroVec, mask255, mask65535, packLo, packHi,
+        );
+        decodeImmLoop128(
+            input, out, inOff + 128, outOff + 96, lim128, errAcc | e,
+            lutLo, lutHi, lutRoll, specialVec, oneVec, zeroVec, mask255, mask65535, packLo, packHi,
+        )
+    }
+
+def decodeImmStep16(
+    input: ImmBytes,
+    out: Bytes,
+    inOff: Int,
+    outOff: Int,
+    lutLo: U8x16,
+    lutHi: U8x16,
+    lutRoll: U8x16,
+    specialVec: U8x16,
+    oneVec: U8x16,
+    mask255: U16x8,
+    mask65535: U32x4,
+    packLo: U8x16,
+): U8x16 = {
+    let v: U8x16 = simdLoadImmBytes(input, inOff);
+    let (m, e) = decodeVec16Raw(v, lutLo, lutHi, lutRoll, specialVec, oneVec, mask255, mask65535);
+    simdStoreBytes(out, outOff, swizzleZero(m, packLo));
+    e
+}
+
+def decodeImmLoop16(
+    input: ImmBytes,
+    out: Bytes,
+    inOff: Int,
+    outOff: Int,
+    lim16: Int,
+    errAcc: U8x16,
+    lutLo: U8x16,
+    lutHi: U8x16,
+    lutRoll: U8x16,
+    specialVec: U8x16,
+    oneVec: U8x16,
+    mask255: U16x8,
+    mask65535: U32x4,
+    packLo: U8x16,
+): U8x16 =
+    if (inOff >= lim16) errAcc
+    else {
+        let e = decodeImmStep16(
+            input, out, inOff, outOff,
+            lutLo, lutHi, lutRoll, specialVec, oneVec, mask255, mask65535, packLo,
+        );
+        decodeImmLoop16(
+            input, out, inOff + 16, outOff + 12, lim16, errAcc | e,
+            lutLo, lutHi, lutRoll, specialVec, oneVec, mask255, mask65535, packLo,
+        )
+    }
+
+def decodeImmTail(input: ImmBytes, out: Bytes, inOff: Int, outOff: Int, dataLen: Int, urlSafe: Bool): Int =
+    if (inOff + 4 <= dataLen) {
+        let v0 = b64DecodeChar(immBytesGet(input, inOff), urlSafe);
+        let v1 = b64DecodeChar(immBytesGet(input, inOff + 1), urlSafe);
+        let v2 = b64DecodeChar(immBytesGet(input, inOff + 2), urlSafe);
+        let v3 = b64DecodeChar(immBytesGet(input, inOff + 3), urlSafe);
+        if (v0 < 0 || v1 < 0 || v2 < 0 || v3 < 0) 1
+        else {
+            let triple = (v0 << 18) | (v1 << 12) | (v2 << 6) | v3;
+            bytesSet(out, outOff, (triple >>> 16) & 255);
+            bytesSet(out, outOff + 1, (triple >>> 8) & 255);
+            bytesSet(out, outOff + 2, triple & 255);
+            decodeImmTail(input, out, inOff + 4, outOff + 3, dataLen, urlSafe)
+        }
+    } else {
+        let rem = dataLen - inOff;
+        if (rem == 0) 0
+        else if (rem == 2) {
+            let v0 = b64DecodeChar(immBytesGet(input, inOff), urlSafe);
+            let v1 = b64DecodeChar(immBytesGet(input, inOff + 1), urlSafe);
+            if (v0 < 0 || v1 < 0) 1
+            else if (!b64Tail2Canonical(v1)) 2
+            else {
+                bytesSet(out, outOff, ((v0 << 2) | (v1 >>> 4)) & 255);
+                0
+            }
+        } else if (rem == 3) {
+            let v0 = b64DecodeChar(immBytesGet(input, inOff), urlSafe);
+            let v1 = b64DecodeChar(immBytesGet(input, inOff + 1), urlSafe);
+            let v2 = b64DecodeChar(immBytesGet(input, inOff + 2), urlSafe);
+            if (v0 < 0 || v1 < 0 || v2 < 0) 1
+            else if (!b64Tail3Canonical(v2)) 2
+            else {
+                bytesSet(out, outOff, ((v0 << 2) | (v1 >>> 4)) & 255);
+                bytesSet(out, outOff + 1, (((v1 & 15) << 4) | (v2 >>> 2)) & 255);
+                0
+            }
+        } else 3
+    }
+
+def decodeImmCore(input: ImmBytes, urlSafe: Bool, allowUnpadded: Bool): Result Bytes String = {
+    let n = immBytesLen(input);
+    if (n == 0) Ok(bytesZeroed(0))
+    else {
+        let padCount =
+            if (immBytesGet(input, n - 1) == 61) (if (n >= 2 && immBytesGet(input, n - 2) == 61) 2 else 1)
+            else 0;
+        if (!b64DecodeLayoutValid(n, padCount, allowUnpadded)) {
+            Err("base64Decode: invalid input length")
+        } else {
+            let dataLen = n - padCount;
+            let outLen = b64DecodedLen(dataLen);
+            let out = bytesZeroed(outLen);
+            let lim128 = b64DecodeSimd128Limit(dataLen, outLen);
+            let lim16 = b64DecodeSimd16Limit(dataLen, outLen);
+            let lutLo = decLutLo(urlSafe);
+            let lutHi = decLutHi(urlSafe);
+            let lutRoll = decLutRoll(urlSafe);
+            let specialVec: U8x16 = splat(if (urlSafe) 95 else 47);
+            let oneVec: U8x16 = splat(1);
+            let zeroVec: U8x16 = zero();
+            let mask255: U16x8 = splat(255);
+            let mask65535: U32x4 = splat(65535);
+            let packLo = decPackShufLo();
+            let packHi = decPackShufHi();
+            let err128 = decodeImmLoop128(
+                input, out, 0, 0, lim128, zeroVec,
+                lutLo, lutHi, lutRoll, specialVec, oneVec, zeroVec, mask255, mask65535, packLo, packHi,
+            );
+            let outOff128 = (lim128 / 4) * 3;
+            let nextIn = if (lim16 > lim128) lim16 else lim128;
+            let errSimd = decodeImmLoop16(
+                input, out, lim128, outOff128, lim16, err128,
+                lutLo, lutHi, lutRoll, specialVec, oneVec, mask255, mask65535, packLo,
+            );
+            if (anyNonZero(errSimd)) {
+                Err("base64Decode: invalid character")
+            } else {
+                let tailOutOff = (nextIn / 4) * 3;
+                let ec = decodeImmTail(input, out, nextIn, tailOutOff, dataLen, urlSafe);
+                if (ec == 1) Err("base64Decode: invalid character")
+                else if (ec == 2) Err("base64Decode: non-canonical trailing bits")
+                else if (ec == 3) Err("base64Decode: invalid trailing quantum")
+                else Ok(out)
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Public API
+// ---------------------------------------------------------------------------
+
+/// SIMD-accelerated standard Base64 encoding (RFC 4648 Section 4, `+`/`/` with `=` padding)
+/// operating directly on `std.bytes.Bytes`.
+pub def base64EncodeRaw(input: Bytes): Bytes = encodeBytesCore(input, false, true)
+
+/// SIMD-accelerated strict standard Base64 decoding (RFC 4648 Section 4)
+/// operating directly on `std.bytes.Bytes`. Enforces exact `len % 4 == 0`, valid characters,
+/// and canonical zero trailing bits.
+pub def base64DecodeRaw(input: Bytes): Result Bytes String = decodeBytesCore(input, false, false)
+
+/// SIMD-accelerated standard Base64 encoding (RFC 4648 Section 4)
+/// operating directly on immutable `std.bytes.ImmBytes`.
+pub def base64EncodeImm(input: ImmBytes): Bytes = encodeImmCore(input, false, true)
+
+/// SIMD-accelerated strict standard Base64 decoding (RFC 4648 Section 4)
+/// operating directly on immutable `std.bytes.ImmBytes`.
+pub def base64DecodeImm(input: ImmBytes): Result Bytes String = decodeImmCore(input, false, false)
+
+/// SIMD-accelerated URL-safe Base64 encoding (RFC 4648 Section 5, `-`/`_`)
+/// with optional `=` padding, operating directly on `std.bytes.Bytes`.
+pub def base64UrlEncodeRaw(input: Bytes, pad: Bool): Bytes = encodeBytesCore(input, true, pad)
+
+/// SIMD-accelerated URL-safe Base64 decoding (RFC 4648 Section 5, accepting padded or unpadded)
+/// operating directly on `std.bytes.Bytes`.
+pub def base64UrlDecodeRaw(input: Bytes): Result Bytes String = decodeBytesCore(input, true, true)
+
+/// Zero-copy hardware-accelerated SHA-256 hex digest of `std.bytes.Bytes`.
+pub def sha256HexRaw(input: Bytes): String = sha256HexBytes(input)
+
+/// Zero-copy hardware-accelerated SHA-256 hex digest of `std.bytes.ImmBytes`.
+pub def sha256HexImm(input: ImmBytes): String = sha256HexImmBytes(input)

@@ -7,6 +7,17 @@ use std.result.{Result, Ok, Err}
 use std.buf.{bufWithCap, bufPushByte, bufToString}
 use std.sha256.{Sha256, sha256New, sha256Update, sha256UpdateByte, sha256FinishHex, sha256Hex as sha256HexImpl}
 
+pub use crypto.b64_simd.{
+    base64EncodeRaw,
+    base64DecodeRaw,
+    base64EncodeImm,
+    base64DecodeImm,
+    base64UrlEncodeRaw,
+    base64UrlDecodeRaw,
+    sha256HexRaw,
+    sha256HexImm,
+}
+
 /// Binary-safe byte sequence (each element is an unsigned byte `0..255`; safe for `0x00` NUL bytes).
 pub data Bytes {
     MkBytes(MutArray Int, Int),
