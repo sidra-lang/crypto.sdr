@@ -57,15 +57,15 @@ pub verified def bytesGet(bs: Bytes, idx: Int): Int
 pub verified def bytesFromString(s: String): Bytes = {
     let n = strLen(s);
     let arr = arrayNew(n, 0);
-    let i = cellNew(0);
-    while (cellGet(i) < n)
-        invariant 0 <= cellGet(i) && cellGet(i) <= n
+    for (idx = 0)
+        invariant 0 <= idx && idx <= n
         invariant arrayLen(arr) == n
-        decreases n - cellGet(i)
+        decreases n - idx
     {
-        let idx = cellGet(i);
-        arraySet(arr, idx, strByteAt(s, idx) & 255);
-        cellSet(i, idx + 1)
+        if (idx < n) {
+            arraySet(arr, idx, strByteAt(s, idx) & 255);
+            continue(idx + 1)
+        } else ()
     };
     MkBytes(arr, n)
 }
@@ -73,14 +73,14 @@ pub verified def bytesFromString(s: String): Bytes = {
 verified def bytesToStringArr(arr: MutArray Int, n: Int): String = {
     let len = arrEffectiveLen(arr, n);
     let out = bufWithCap(len);
-    let i = cellNew(0);
-    while (cellGet(i) < len)
-        invariant 0 <= cellGet(i) && cellGet(i) <= len
-        decreases len - cellGet(i)
+    for (idx = 0)
+        invariant 0 <= idx && idx <= len
+        decreases len - idx
     {
-        let idx = cellGet(i);
-        bufPushByte(out, arrayGet(arr, idx) & 255);
-        cellSet(i, idx + 1)
+        if (idx < len) {
+            bufPushByte(out, arrayGet(arr, idx) & 255);
+            continue(idx + 1)
+        } else ()
     };
     bufToString(out)
 }
@@ -100,17 +100,15 @@ pub verified def bytesRepeat(byteVal: Int, count: Int): Bytes = {
 verified def constantTimeEqLoop(a: Bytes, b: Bytes, la: Int): Bool
     requires la >= 0
 = {
-    let diff = cellNew(0);
-    let i = cellNew(0);
-    while (cellGet(i) < la)
-        invariant 0 <= cellGet(i) && cellGet(i) <= la
-        decreases la - cellGet(i)
+    let diff = for (idx = 0, acc = 0)
+        invariant 0 <= idx && idx <= la
+        decreases la - idx
     {
-        let idx = cellGet(i);
-        cellSet(diff, cellGet(diff) | (bytesGet(a, idx) ^ bytesGet(b, idx)));
-        cellSet(i, idx + 1)
+        if (idx < la) {
+            continue(idx + 1, acc | (bytesGet(a, idx) ^ bytesGet(b, idx)))
+        } else acc
     };
-    cellGet(diff) == 0
+    diff == 0
 }
 
 /// Constant-time equality on `Bytes` buffers.
@@ -130,17 +128,15 @@ pub verified def constantTimeEq(a: String, b: String): Bool
     let lb = strLen(b);
     if (la != lb) false
     else {
-        let diff = cellNew(0);
-        let i = cellNew(0);
-        while (cellGet(i) < la)
-            invariant 0 <= cellGet(i) && cellGet(i) <= la
-            decreases la - cellGet(i)
+        let diff = for (idx = 0, acc = 0)
+            invariant 0 <= idx && idx <= la
+            decreases la - idx
         {
-            let idx = cellGet(i);
-            cellSet(diff, cellGet(diff) | (strByteAt(a, idx) ^ strByteAt(b, idx)));
-            cellSet(i, idx + 1)
+            if (idx < la) {
+                continue(idx + 1, acc | (strByteAt(a, idx) ^ strByteAt(b, idx)))
+            } else acc
         };
-        cellGet(diff) == 0
+        diff == 0
     }
 }
 
@@ -167,21 +163,21 @@ verified def hexNibble(b: Int): Int
 verified def hexEncodeArr(arr: MutArray Int, n: Int, upper: Bool): String = {
     let len = arrEffectiveLen(arr, n);
     let out = bufWithCap(if (len > 1073741823) 2147483647 else len * 2);
-    let i = cellNew(0);
-    while (cellGet(i) < len)
-        invariant 0 <= cellGet(i) && cellGet(i) <= len
-        decreases len - cellGet(i)
+    for (idx = 0)
+        invariant 0 <= idx && idx <= len
+        decreases len - idx
     {
-        let idx = cellGet(i);
-        let b = arrayGet(arr, idx) & 255;
-        if (upper) {
-            bufPushByte(out, hexUpperDigit((b >>> 4) & 15));
-            bufPushByte(out, hexUpperDigit(b & 15))
-        } else {
-            bufPushByte(out, hexLowerDigit((b >>> 4) & 15));
-            bufPushByte(out, hexLowerDigit(b & 15))
-        };
-        cellSet(i, idx + 1)
+        if (idx < len) {
+            let b = arrayGet(arr, idx) & 255;
+            if (upper) {
+                bufPushByte(out, hexUpperDigit((b >>> 4) & 15));
+                bufPushByte(out, hexUpperDigit(b & 15))
+            } else {
+                bufPushByte(out, hexLowerDigit((b >>> 4) & 15));
+                bufPushByte(out, hexLowerDigit(b & 15))
+            };
+            continue(idx + 1)
+        } else ()
     };
     bufToString(out)
 }
@@ -209,25 +205,22 @@ pub verified def hexDecodeBytes(hex: String): Result Bytes String = {
     else {
         let outLen = n / 2;
         let arr = arrayNew(outLen, 0);
-        let i = cellNew(0);
-        let errOpt = cellNew(false);
-        while (cellGet(i) < n && !cellGet(errOpt))
-            invariant 0 <= cellGet(i) && cellGet(i) <= n && (cellGet(i) & 1) == 0
+        for (idx = 0)
+            invariant 0 <= idx && idx <= n && (idx & 1) == 0
             invariant arrayLen(arr) == outLen
-            decreases n - cellGet(i)
+            decreases n - idx
         {
-            let idx = cellGet(i);
-            let hi = hexNibble(strByteAt(hex, idx));
-            let lo = hexNibble(strByteAt(hex, idx + 1));
-            if (hi < 0 || lo < 0) {
-                cellSet(errOpt, true)
-            } else {
-                arraySet(arr, idx / 2, (hi << 4) | lo)
-            };
-            cellSet(i, idx + 2)
-        };
-        if (cellGet(errOpt)) Err("hexDecode: invalid hex character")
-        else Ok(MkBytes(arr, outLen))
+            if (idx < n) {
+                let hi = hexNibble(strByteAt(hex, idx));
+                let lo = hexNibble(strByteAt(hex, idx + 1));
+                if (hi < 0 || lo < 0) {
+                    Err("hexDecode: invalid hex character")
+                } else {
+                    arraySet(arr, idx / 2, (hi << 4) | lo);
+                    continue(idx + 2)
+                }
+            } else Ok(MkBytes(arr, outLen))
+        }
     }
 }
 
@@ -240,14 +233,14 @@ pub verified def hexDecode(hex: String): Result String String = match hexDecodeB
 verified def sha256HexArr(arr: MutArray Int, n: Int): String = {
     let len = arrEffectiveLen(arr, n);
     let ctx = sha256New();
-    let i = cellNew(0);
-    while (cellGet(i) < len)
-        invariant 0 <= cellGet(i) && cellGet(i) <= len
-        decreases len - cellGet(i)
+    for (idx = 0)
+        invariant 0 <= idx && idx <= len
+        decreases len - idx
     {
-        let idx = cellGet(i);
-        sha256UpdateByte(ctx, arrayGet(arr, idx) & 255);
-        cellSet(i, idx + 1)
+        if (idx < len) {
+            sha256UpdateByte(ctx, arrayGet(arr, idx) & 255);
+            continue(idx + 1)
+        } else ()
     };
     sha256FinishHex(ctx)
 }
@@ -268,28 +261,28 @@ pub verified def sha256Bytes(input: String): Bytes =
     }
 
 verified def sha256UpdatePad(ctx: Sha256, keyBytes: Bytes, keyLen: Int, padByte: Int): Void = {
-    let i = cellNew(0);
-    while (cellGet(i) < 64)
-        invariant 0 <= cellGet(i) && cellGet(i) <= 64
-        decreases 64 - cellGet(i)
+    for (idx = 0)
+        invariant 0 <= idx && idx <= 64
+        decreases 64 - idx
     {
-        let idx = cellGet(i);
-        let kb = if (idx < keyLen) bytesGet(keyBytes, idx) else 0;
-        sha256UpdateByte(ctx, kb ^ padByte);
-        cellSet(i, idx + 1)
+        if (idx < 64) {
+            let kb = if (idx < keyLen) bytesGet(keyBytes, idx) else 0;
+            sha256UpdateByte(ctx, kb ^ padByte);
+            continue(idx + 1)
+        } else ()
     }
 }
 
 verified def sha256UpdateBytes(ctx: Sha256, bs: Bytes): Void = {
     let n = bytesLen(bs);
-    let i = cellNew(0);
-    while (cellGet(i) < n)
-        invariant 0 <= cellGet(i) && cellGet(i) <= n
-        decreases n - cellGet(i)
+    for (idx = 0)
+        invariant 0 <= idx && idx <= n
+        decreases n - idx
     {
-        let idx = cellGet(i);
-        sha256UpdateByte(ctx, bytesGet(bs, idx));
-        cellSet(i, idx + 1)
+        if (idx < n) {
+            sha256UpdateByte(ctx, bytesGet(bs, idx));
+            continue(idx + 1)
+        } else ()
     }
 }
 
@@ -354,40 +347,40 @@ verified def base64EncodeArr(arr: MutArray Int, n: Int, urlSafe: Bool, pad: Bool
     let len = arrEffectiveLen(arr, n);
     let groups = len / 3 + (if ((len % 3) > 0) 1 else 0);
     let out = bufWithCap(if (groups > 536870911) 2147483647 else groups * 4);
-    let i = cellNew(0);
-    while (cellGet(i) <= len - 3)
-        invariant 0 <= cellGet(i) && cellGet(i) <= len
-        decreases len - cellGet(i)
+    for (idx = 0)
+        invariant 0 <= idx && idx <= len
+        decreases len - idx
     {
-        let idx = cellGet(i);
-        let b0 = arrayGet(arr, idx) & 255;
-        let b1 = arrayGet(arr, idx + 1) & 255;
-        let b2 = arrayGet(arr, idx + 2) & 255;
-        let triple = (b0 << 16) | (b1 << 8) | b2;
-        bufPushByte(out, b64AlphabetByte((triple >>> 18) & 63, urlSafe));
-        bufPushByte(out, b64AlphabetByte((triple >>> 12) & 63, urlSafe));
-        bufPushByte(out, b64AlphabetByte((triple >>> 6) & 63, urlSafe));
-        bufPushByte(out, b64AlphabetByte(triple & 63, urlSafe));
-        cellSet(i, idx + 3)
+        if (idx <= len - 3) {
+            let b0 = arrayGet(arr, idx) & 255;
+            let b1 = arrayGet(arr, idx + 1) & 255;
+            let b2 = arrayGet(arr, idx + 2) & 255;
+            let triple = (b0 << 16) | (b1 << 8) | b2;
+            bufPushByte(out, b64AlphabetByte((triple >>> 18) & 63, urlSafe));
+            bufPushByte(out, b64AlphabetByte((triple >>> 12) & 63, urlSafe));
+            bufPushByte(out, b64AlphabetByte((triple >>> 6) & 63, urlSafe));
+            bufPushByte(out, b64AlphabetByte(triple & 63, urlSafe));
+            continue(idx + 3)
+        } else {
+            let rem = len - idx;
+            if (rem == 1) {
+                let b0 = arrayGet(arr, idx) & 255;
+                bufPushByte(out, b64AlphabetByte((b0 >>> 2) & 63, urlSafe));
+                bufPushByte(out, b64AlphabetByte((b0 & 3) << 4, urlSafe));
+                if (pad) {
+                    bufPushByte(out, 61);
+                    bufPushByte(out, 61)
+                } else ()
+            } else if (rem == 2) {
+                let b0 = arrayGet(arr, idx) & 255;
+                let b1 = arrayGet(arr, idx + 1) & 255;
+                bufPushByte(out, b64AlphabetByte((b0 >>> 2) & 63, urlSafe));
+                bufPushByte(out, b64AlphabetByte(((b0 & 3) << 4) | ((b1 >>> 4) & 15), urlSafe));
+                bufPushByte(out, b64AlphabetByte((b1 & 15) << 2, urlSafe));
+                if (pad) bufPushByte(out, 61) else ()
+            } else ()
+        }
     };
-    let rem = len - cellGet(i);
-    if (rem == 1) {
-        let b0 = arrayGet(arr, cellGet(i)) & 255;
-        bufPushByte(out, b64AlphabetByte((b0 >>> 2) & 63, urlSafe));
-        bufPushByte(out, b64AlphabetByte((b0 & 3) << 4, urlSafe));
-        if (pad) {
-            bufPushByte(out, 61);
-            bufPushByte(out, 61)
-        } else ()
-    } else if (rem == 2) {
-        let idx = cellGet(i);
-        let b0 = arrayGet(arr, idx) & 255;
-        let b1 = arrayGet(arr, idx + 1) & 255;
-        bufPushByte(out, b64AlphabetByte((b0 >>> 2) & 63, urlSafe));
-        bufPushByte(out, b64AlphabetByte(((b0 & 3) << 4) | ((b1 >>> 4) & 15), urlSafe));
-        bufPushByte(out, b64AlphabetByte((b1 & 15) << 2, urlSafe));
-        if (pad) bufPushByte(out, 61) else ()
-    } else ();
     bufToString(out)
 }
 
@@ -399,15 +392,10 @@ verified def base64DecodeBytesCore(input: String, urlSafe: Bool, allowUnpadded: 
     let n = strLen(input);
     if (n == 0) Ok(MkBytes(arrayNew(0, 0), 0))
     else {
-        let padCount = cellNew(0);
-        if (strByteAt(input, n - 1) == 61) {
-            cellSet(padCount, 1);
-            if (n >= 2 && strByteAt(input, n - 2) == 61) {
-                cellSet(padCount, 2)
-            } else ()
-        } else ();
-
-        let p = cellGet(padCount);
+        let p =
+            if (strByteAt(input, n - 1) == 61) {
+                if (n >= 2 && strByteAt(input, n - 2) == 61) 2 else 1
+            } else 0;
         let dataLen = n - p;
         let badLen =
             if (!allowUnpadded) ((n % 4) != 0)
@@ -419,74 +407,60 @@ verified def base64DecodeBytesCore(input: String, urlSafe: Bool, allowUnpadded: 
         } else {
             let outCap = (dataLen / 4) * 3 + ((dataLen % 4) * 3) / 4;
             let arr = arrayNew(outCap, 0);
-            let outPos = cellNew(0);
-            let i = cellNew(0);
-            let errCode = cellNew(0); // 0 = ok, 1 = invalid char, 2 = non-canonical, 3 = invalid trailing quantum
 
-            while (cellGet(i) <= dataLen - 4 && cellGet(errCode) == 0)
-                invariant 0 <= cellGet(i) && cellGet(i) <= dataLen && (cellGet(i) % 4) == 0
-                invariant cellGet(errCode) == 0 ==> cellGet(outPos) == (cellGet(i) / 4) * 3
+            for (idx = 0, op = 0)
+                invariant 0 <= idx && idx <= dataLen && (idx % 4) == 0
+                invariant op == (idx / 4) * 3
                 invariant arrayLen(arr) == outCap
-                decreases dataLen - cellGet(i)
+                decreases dataLen - idx
             {
-                let idx = cellGet(i);
-                let v0 = b64DecodeVal(strByteAt(input, idx), urlSafe);
-                let v1 = b64DecodeVal(strByteAt(input, idx + 1), urlSafe);
-                let v2 = b64DecodeVal(strByteAt(input, idx + 2), urlSafe);
-                let v3 = b64DecodeVal(strByteAt(input, idx + 3), urlSafe);
-                if (v0 < 0 || v1 < 0 || v2 < 0 || v3 < 0) {
-                    cellSet(errCode, 1)
-                } else {
-                    let triple = (v0 << 18) | (v1 << 12) | (v2 << 6) | v3;
-                    let op = cellGet(outPos);
-                    arraySet(arr, op, (triple >>> 16) & 255);
-                    arraySet(arr, op + 1, (triple >>> 8) & 255);
-                    arraySet(arr, op + 2, triple & 255);
-                    cellSet(outPos, op + 3)
-                };
-                cellSet(i, idx + 4)
-            };
-
-            if (cellGet(errCode) == 0) {
-                let rem = dataLen - cellGet(i);
-                if (rem == 2) {
-                    let idx = cellGet(i);
-                    let v0 = b64DecodeVal(strByteAt(input, idx), urlSafe);
-                    let v1 = b64DecodeVal(strByteAt(input, idx + 1), urlSafe);
-                    if (v0 < 0 || v1 < 0) {
-                        cellSet(errCode, 1)
-                    } else if ((v1 & 15) != 0) {
-                        cellSet(errCode, 2)
-                    } else {
-                        let op = cellGet(outPos);
-                        arraySet(arr, op, ((v0 << 2) | (v1 >>> 4)) & 255);
-                        cellSet(outPos, op + 1)
-                    }
-                } else if (rem == 3) {
-                    let idx = cellGet(i);
+                if (idx <= dataLen - 4) {
                     let v0 = b64DecodeVal(strByteAt(input, idx), urlSafe);
                     let v1 = b64DecodeVal(strByteAt(input, idx + 1), urlSafe);
                     let v2 = b64DecodeVal(strByteAt(input, idx + 2), urlSafe);
-                    if (v0 < 0 || v1 < 0 || v2 < 0) {
-                        cellSet(errCode, 1)
-                    } else if ((v2 & 3) != 0) {
-                        cellSet(errCode, 2)
+                    let v3 = b64DecodeVal(strByteAt(input, idx + 3), urlSafe);
+                    if (v0 < 0 || v1 < 0 || v2 < 0 || v3 < 0) {
+                        Err("base64Decode: invalid character")
                     } else {
-                        let op = cellGet(outPos);
-                        arraySet(arr, op, ((v0 << 2) | (v1 >>> 4)) & 255);
-                        arraySet(arr, op + 1, (((v1 & 15) << 4) | (v2 >>> 2)) & 255);
-                        cellSet(outPos, op + 2)
+                        let triple = (v0 << 18) | (v1 << 12) | (v2 << 6) | v3;
+                        arraySet(arr, op, (triple >>> 16) & 255);
+                        arraySet(arr, op + 1, (triple >>> 8) & 255);
+                        arraySet(arr, op + 2, triple & 255);
+                        continue(idx + 4, op + 3)
                     }
-                } else if (rem != 0) {
-                    cellSet(errCode, 3)
-                } else ()
-            } else ();
-
-            let ec = cellGet(errCode);
-            if (ec == 1) Err("base64Decode: invalid character")
-            else if (ec == 2) Err("base64Decode: non-canonical trailing bits")
-            else if (ec == 3) Err("base64Decode: invalid trailing quantum")
-            else Ok(MkBytes(arr, cellGet(outPos)))
+                } else {
+                    let rem = dataLen - idx;
+                    if (rem == 2) {
+                        let v0 = b64DecodeVal(strByteAt(input, idx), urlSafe);
+                        let v1 = b64DecodeVal(strByteAt(input, idx + 1), urlSafe);
+                        if (v0 < 0 || v1 < 0) {
+                            Err("base64Decode: invalid character")
+                        } else if ((v1 & 15) != 0) {
+                            Err("base64Decode: non-canonical trailing bits")
+                        } else {
+                            arraySet(arr, op, ((v0 << 2) | (v1 >>> 4)) & 255);
+                            Ok(MkBytes(arr, op + 1))
+                        }
+                    } else if (rem == 3) {
+                        let v0 = b64DecodeVal(strByteAt(input, idx), urlSafe);
+                        let v1 = b64DecodeVal(strByteAt(input, idx + 1), urlSafe);
+                        let v2 = b64DecodeVal(strByteAt(input, idx + 2), urlSafe);
+                        if (v0 < 0 || v1 < 0 || v2 < 0) {
+                            Err("base64Decode: invalid character")
+                        } else if ((v2 & 3) != 0) {
+                            Err("base64Decode: non-canonical trailing bits")
+                        } else {
+                            arraySet(arr, op, ((v0 << 2) | (v1 >>> 4)) & 255);
+                            arraySet(arr, op + 1, (((v1 & 15) << 4) | (v2 >>> 2)) & 255);
+                            Ok(MkBytes(arr, op + 2))
+                        }
+                    } else if (rem != 0) {
+                        Err("base64Decode: invalid trailing quantum")
+                    } else {
+                        Ok(MkBytes(arr, op))
+                    }
+                }
+            }
         }
     }
 }
