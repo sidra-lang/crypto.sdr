@@ -4,9 +4,25 @@
 // (Linux/macOS/Windows), wasm32, and JS targets with zero C FFI dependencies.
 
 use std.result.{Result, Ok, Err}
-use std.buf.{bufWithCap, bufPushByte, bufToString}
+use std.bytes.{bytesWithCap, bytesPushByte, bytesToString as stdBytesToString}
 use std.sha256.{Sha256, sha256New, sha256Update, sha256UpdateByte, sha256FinishHex, sha256Hex as sha256HexImpl}
 
+use crypto.bytes.{arrEffectiveLen}
+pub use crypto.bytes.{
+    Bytes,
+    MkBytes,
+    bytesFromArray,
+    bytesLen,
+    bytesGet,
+    bytesFromString,
+    bytesToString,
+    bytesRepeat,
+    bytesSlice,
+    bytesConcat2,
+    bytesConcat,
+    constantTimeEqBytes,
+    constantTimeEq,
+}
 pub use crypto.b64_simd.{
     base64EncodeRaw,
     base64DecodeRaw,
@@ -17,127 +33,47 @@ pub use crypto.b64_simd.{
     sha256HexRaw,
     sha256HexImm,
 }
-
-/// Binary-safe byte sequence (each element is an unsigned byte `0..255`; safe for `0x00` NUL bytes).
-pub data Bytes {
-    MkBytes(MutArray Int, Int),
+pub use crypto.keccak.{
+    KeccakSponge,
+    isKeccakRateValid,
+    keccakF1600,
+    keccakNew,
+    keccakAbsorb,
+    keccakAbsorbByte,
+    keccakFinalize,
+    keccakSqueezeByte,
+    keccakSqueezeBytes,
+    sha3_256,
+    sha3_512,
+    shake128,
+    shake256,
+    shake128Init,
 }
-
-verified def arrEffectiveLen(arr: MutArray Int, n: Int): Int
-    ensures res -> 0 <= res && res <= arrayLen(arr)
-= {
-    let cap = arrayLen(arr);
-    if (n < 0) 0 else if (n > cap) cap else n
+pub use crypto.mlkem768.{
+    mlkem768EkBytes,
+    mlkem768DkBytes,
+    mlkem768CtBytes,
+    mlkem768SsBytes,
+    mlkem768ValidateEk,
+    mlkem768KeygenInternal,
+    mlkem768EncapsInternal,
+    mlkem768DecapsInternal,
+    modQ,
+    compressCoeff,
+    decompressCoeff,
+    isValidEkCoeff,
 }
-
-verified def arrEffectiveLenNonNeg(arr: MutArray Int, n: Int): Int
-    ensures res -> res >= 0
-= arrEffectiveLen(arr, n)
-
-/// Return the number of bytes in `bs`.
-pub verified def bytesLen(bs: Bytes): Int
-    ensures res -> res >= 0
-= match bs { MkBytes(arr, n) -> arrEffectiveLenNonNeg(arr, n) }
-
-verified def arrGetByteChecked(arr: MutArray Int, n: Int, idx: Int): Int
-    ensures res -> res >= 0 && res <= 255
-= {
-    let lim = arrEffectiveLen(arr, n);
-    if (idx < 0 || idx >= lim) 0 else arrayGet(arr, idx) & 255
+pub use crypto.x25519.{
+    x25519Base,
+    x25519Dh,
 }
-
-/// Return the byte at `idx` (`0..255`), or `0` if out of bounds.
-pub verified def bytesGet(bs: Bytes, idx: Int): Int
-    ensures res -> res >= 0 && res <= 255
-= match bs {
-    MkBytes(arr, n) -> arrGetByteChecked(arr, n, idx),
-}
-
-/// Convert a UTF-8 `String` into a `Bytes` buffer.
-pub verified def bytesFromString(s: String): Bytes = {
-    let n = strLen(s);
-    let arr = arrayNew(n, 0);
-    for (idx = 0)
-        invariant 0 <= idx && idx <= n
-        invariant arrayLen(arr) == n
-        decreases n - idx
-    {
-        if (idx < n) {
-            arraySet(arr, idx, strByteAt(s, idx) & 255);
-            continue(idx + 1)
-        } else ()
-    };
-    MkBytes(arr, n)
-}
-
-verified def bytesToStringArr(arr: MutArray Int, n: Int): String = {
-    let len = arrEffectiveLen(arr, n);
-    let out = bufWithCap(len);
-    for (idx = 0)
-        invariant 0 <= idx && idx <= len
-        decreases len - idx
-    {
-        if (idx < len) {
-            bufPushByte(out, arrayGet(arr, idx) & 255);
-            continue(idx + 1)
-        } else ()
-    };
-    bufToString(out)
-}
-
-/// Convert a `Bytes` buffer into a `String` (note: Sidra strings are NUL-terminated; use `Bytes` for binary data containing `0x00`).
-pub verified def bytesToString(bs: Bytes): String = match bs {
-    MkBytes(arr, n) -> bytesToStringArr(arr, n),
-}
-
-/// Create a `Bytes` buffer of length `count` filled with `byteVal & 255`.
-pub verified def bytesRepeat(byteVal: Int, count: Int): Bytes = {
-    let n = if (count < 0) 0 else count;
-    let arr = arrayNew(n, byteVal & 255);
-    MkBytes(arr, n)
-}
-
-verified def constantTimeEqLoop(a: Bytes, b: Bytes, la: Int): Bool
-    requires la >= 0
-= {
-    let diff = for (idx = 0, acc = 0)
-        invariant 0 <= idx && idx <= la
-        decreases la - idx
-    {
-        if (idx < la) {
-            continue(idx + 1, acc | (bytesGet(a, idx) ^ bytesGet(b, idx)))
-        } else acc
-    };
-    diff == 0
-}
-
-/// Constant-time equality on `Bytes` buffers.
-pub verified def constantTimeEqBytes(a: Bytes, b: Bytes): Bool = {
-    let la = bytesLen(a);
-    let lb = bytesLen(b);
-    let same = if (la != lb) false else constantTimeEqLoop(a, b, la);
-    assert(same ==> la == lb);
-    same
-}
-
-/// Constant-time string comparison to avoid timing side channels when verifying hex/Base64 MACs.
-pub verified def constantTimeEq(a: String, b: String): Bool
-    ensures res -> res ==> (strLen(a) == strLen(b))
-= {
-    let la = strLen(a);
-    let lb = strLen(b);
-    if (la != lb) false
-    else {
-        let diff = for (idx = 0, acc = 0)
-            invariant 0 <= idx && idx <= la
-            decreases la - idx
-        {
-            if (idx < la) {
-                continue(idx + 1, acc | (strByteAt(a, idx) ^ strByteAt(b, idx)))
-            } else acc
-        };
-        diff == 0
-    }
+pub use crypto.chacha20poly1305.{
+    pad16Len,
+    chacha20Block,
+    chacha20Xor,
+    poly1305Mac,
+    aeadSeal,
+    aeadOpen,
 }
 
 verified def hexLowerDigit(nib: Int): Int
@@ -162,7 +98,7 @@ verified def hexNibble(b: Int): Int
 
 verified def hexEncodeArr(arr: MutArray Int, n: Int, upper: Bool): String = {
     let len = arrEffectiveLen(arr, n);
-    let out = bufWithCap(if (len > 1073741823) 2147483647 else len * 2);
+    let out = bytesWithCap(if (len > 1073741823) 2147483647 else len * 2);
     for (idx = 0)
         invariant 0 <= idx && idx <= len
         decreases len - idx
@@ -170,16 +106,16 @@ verified def hexEncodeArr(arr: MutArray Int, n: Int, upper: Bool): String = {
         if (idx < len) {
             let b = arrayGet(arr, idx) & 255;
             if (upper) {
-                bufPushByte(out, hexUpperDigit((b >>> 4) & 15));
-                bufPushByte(out, hexUpperDigit(b & 15))
+                bytesPushByte(out, hexUpperDigit((b >>> 4) & 15));
+                bytesPushByte(out, hexUpperDigit(b & 15))
             } else {
-                bufPushByte(out, hexLowerDigit((b >>> 4) & 15));
-                bufPushByte(out, hexLowerDigit(b & 15))
+                bytesPushByte(out, hexLowerDigit((b >>> 4) & 15));
+                bytesPushByte(out, hexLowerDigit(b & 15))
             };
             continue(idx + 1)
         } else ()
     };
-    bufToString(out)
+    stdBytesToString(out)
 }
 
 /// Encode binary `Bytes` as lowercase hexadecimal (`0-9a-f`).
@@ -260,6 +196,13 @@ pub verified def sha256Bytes(input: String): Bytes =
         Err(_) -> MkBytes(arrayNew(0, 0), 0),
     }
 
+/// Compute the FIPS 180-4 SHA-256 digest of binary `input` as 32-byte `Bytes`.
+pub verified def sha256RawBytes(input: Bytes): Bytes =
+    match hexDecodeBytes(sha256HexBytes(input)) {
+        Ok(raw) -> raw,
+        Err(_) -> MkBytes(arrayNew(32, 0), 32),
+    }
+
 verified def sha256UpdatePad(ctx: Sha256, keyBytes: Bytes, keyLen: Int, padByte: Int): Void = {
     for (idx = 0)
         invariant 0 <= idx && idx <= 64
@@ -321,6 +264,13 @@ pub verified def hmacSha256Bytes(key: String, message: String): Bytes =
         Err(_) -> MkBytes(arrayNew(0, 0), 0),
     }
 
+/// Compute RFC 2104 HMAC-SHA256 of binary `message` using binary `key`, returning 32-byte `Bytes`.
+pub verified def hmacSha256RawBytes(key: Bytes, message: Bytes): Bytes =
+    match hexDecodeBytes(hmacSha256HexBytes(key, message)) {
+        Ok(raw) -> raw,
+        Err(_) -> MkBytes(arrayNew(32, 0), 32),
+    }
+
 verified def b64AlphabetByte(idx: Int, urlSafe: Bool): Int
     requires idx >= 0 && idx < 64
     ensures res -> res >= 0 && res <= 127
@@ -346,7 +296,7 @@ verified def b64DecodeVal(b: Int, urlSafe: Bool): Int
 verified def base64EncodeArr(arr: MutArray Int, n: Int, urlSafe: Bool, pad: Bool): String = {
     let len = arrEffectiveLen(arr, n);
     let groups = len / 3 + (if ((len % 3) > 0) 1 else 0);
-    let out = bufWithCap(if (groups > 536870911) 2147483647 else groups * 4);
+    let out = bytesWithCap(if (groups > 536870911) 2147483647 else groups * 4);
     for (idx = 0)
         invariant 0 <= idx && idx <= len
         decreases len - idx
@@ -356,32 +306,32 @@ verified def base64EncodeArr(arr: MutArray Int, n: Int, urlSafe: Bool, pad: Bool
             let b1 = arrayGet(arr, idx + 1) & 255;
             let b2 = arrayGet(arr, idx + 2) & 255;
             let triple = (b0 << 16) | (b1 << 8) | b2;
-            bufPushByte(out, b64AlphabetByte((triple >>> 18) & 63, urlSafe));
-            bufPushByte(out, b64AlphabetByte((triple >>> 12) & 63, urlSafe));
-            bufPushByte(out, b64AlphabetByte((triple >>> 6) & 63, urlSafe));
-            bufPushByte(out, b64AlphabetByte(triple & 63, urlSafe));
+            bytesPushByte(out, b64AlphabetByte((triple >>> 18) & 63, urlSafe));
+            bytesPushByte(out, b64AlphabetByte((triple >>> 12) & 63, urlSafe));
+            bytesPushByte(out, b64AlphabetByte((triple >>> 6) & 63, urlSafe));
+            bytesPushByte(out, b64AlphabetByte(triple & 63, urlSafe));
             continue(idx + 3)
         } else {
             let rem = len - idx;
             if (rem == 1) {
                 let b0 = arrayGet(arr, idx) & 255;
-                bufPushByte(out, b64AlphabetByte((b0 >>> 2) & 63, urlSafe));
-                bufPushByte(out, b64AlphabetByte((b0 & 3) << 4, urlSafe));
+                bytesPushByte(out, b64AlphabetByte((b0 >>> 2) & 63, urlSafe));
+                bytesPushByte(out, b64AlphabetByte((b0 & 3) << 4, urlSafe));
                 if (pad) {
-                    bufPushByte(out, 61);
-                    bufPushByte(out, 61)
+                    bytesPushByte(out, 61);
+                    bytesPushByte(out, 61)
                 } else ()
             } else if (rem == 2) {
                 let b0 = arrayGet(arr, idx) & 255;
                 let b1 = arrayGet(arr, idx + 1) & 255;
-                bufPushByte(out, b64AlphabetByte((b0 >>> 2) & 63, urlSafe));
-                bufPushByte(out, b64AlphabetByte(((b0 & 3) << 4) | ((b1 >>> 4) & 15), urlSafe));
-                bufPushByte(out, b64AlphabetByte((b1 & 15) << 2, urlSafe));
-                if (pad) bufPushByte(out, 61) else ()
+                bytesPushByte(out, b64AlphabetByte((b0 >>> 2) & 63, urlSafe));
+                bytesPushByte(out, b64AlphabetByte(((b0 & 3) << 4) | ((b1 >>> 4) & 15), urlSafe));
+                bytesPushByte(out, b64AlphabetByte((b1 & 15) << 2, urlSafe));
+                if (pad) bytesPushByte(out, 61) else ()
             } else ()
         }
     };
-    bufToString(out)
+    stdBytesToString(out)
 }
 
 verified def base64EncodeBytesCore(bs: Bytes, urlSafe: Bool, pad: Bool): String = match bs {

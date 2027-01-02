@@ -34,10 +34,10 @@ jobs:
           echo "$HOME/.local/z3/bin" >> "$GITHUB_PATH"
           "$HOME/.local/z3/bin/z3" --version
 
-      - name: Install Sidra v0.10.0 release toolchain
+      - name: Install Sidra v0.12.0 release toolchain
         run: |
           mkdir -p "$HOME/.sidra"
-          curl -fsSL --retry 3 "https://github.com/sidra-lang/sidra.sdr/releases/download/v0.10.0/sidra-v0.10.0-linux-x86_64.tar.gz" \
+          curl -fsSL --retry 3 "https://github.com/sidra-lang/sidra.sdr/releases/download/v0.12.0/sidra-v0.12.0-linux-x86_64.tar.gz" \
             | tar -xz -C "$HOME/.sidra" --strip-components=1
           echo "$HOME/.sidra/bin" >> "$GITHUB_PATH"
           "$HOME/.sidra/bin/sidra" --version

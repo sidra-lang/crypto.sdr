@@ -4,6 +4,11 @@ Pure-Sidra cryptographic primitives and high-throughput SIMD-accelerated binary/
 
 ## Features
 
+- **Post-Quantum & Modern Asymmetric/AEAD Primitives** (zero C FFI, cross-verified against NIST FIPS 202/203, OpenSSL 3.5, RFC 7748, RFC 8439):
+  - **FIPS 202 Keccak / SHA-3 / SHAKE** (`crypto.keccak`): `sha3_256`, `sha3_512`, `shake128`, `shake256`, incremental `KeccakSponge`
+  - **FIPS 203 ML-KEM-768** (`crypto.mlkem768`): `mlkem768KeygenInternal`, `mlkem768EncapsInternal`, `mlkem768DecapsInternal`, `mlkem768ValidateEk`, with Z3-verified `modQ`/`compressCoeff`/`decompressCoeff`/`isValidEkCoeff`
+  - **RFC 7748 X25519** (`crypto.x25519`): constant-time Montgomery ladder `x25519Base`, `x25519Dh`
+  - **RFC 8439 ChaCha20-Poly1305** (`crypto.chacha20poly1305`): `chacha20Block`, `chacha20Xor`, `poly1305Mac`, `aeadSeal`, `aeadOpen`
 - **SIMD Base64 / Base64URL on `std.bytes.{Bytes, ImmBytes}`** (RFC 4648 Sections 4 & 5, Muła-Lemire vectorized `std.simd` with Z3-verified length/bounds/canonical-bit kernels, zero `Cell`, zero `while`, zero `unsafe`):
   - `base64EncodeRaw`, `base64DecodeRaw`
   - `base64EncodeImm`, `base64DecodeImm`
@@ -22,7 +27,7 @@ Add to your `sidra.toml`:
 
 ```toml
 [deps]
-crypto = { git = "github.com/sidra-lang/crypto.sdr", version = "0.3.0" }
+crypto = { git = "github.com/sidra-lang/crypto.sdr", version = "0.4.0" }
 ```
 
 ```sidra
