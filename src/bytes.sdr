@@ -1,0 +1,193 @@
+// Binary-safe byte sequence (`crypto.bytes`) and constant-time equality primitives.
+// Portable across native (Linux/macOS/Windows), iOS, wasm-gc, and JS with zero C FFI.
+
+use std.bytes.{bytesWithCap, bytesPushByte, bytesToString as stdBytesToString}
+
+/// Binary-safe byte sequence (each element is an unsigned byte `0..255`; safe for `0x00` NUL bytes).
+pub data Bytes {
+    MkBytes(MutArray Int, Int),
+}
+
+pub verified def arrEffectiveLen(arr: MutArray Int, n: Int): Int
+    ensures res -> 0 <= res && res <= arrayLen(arr)
+= {
+    let cap = arrayLen(arr);
+    if (n < 0) 0 else if (n > cap) cap else n
+}
+
+verified def arrEffectiveLenNonNeg(arr: MutArray Int, n: Int): Int
+    ensures res -> res >= 0
+= arrEffectiveLen(arr, n)
+
+/// Return the number of bytes in `bs`.
+pub verified def bytesLen(bs: Bytes): Int
+    ensures res -> res >= 0
+= match bs { MkBytes(arr, n) -> arrEffectiveLenNonNeg(arr, n) }
+
+verified def arrGetByteChecked(arr: MutArray Int, n: Int, idx: Int): Int
+    ensures res -> res >= 0 && res <= 255
+= {
+    let lim = arrEffectiveLen(arr, n);
+    if (idx < 0 || idx >= lim) 0 else arrayGet(arr, idx) & 255
+}
+
+/// Return the byte at `idx` (`0..255`), or `0` if out of bounds.
+pub verified def bytesGet(bs: Bytes, idx: Int): Int
+    ensures res -> res >= 0 && res <= 255
+= match bs {
+    MkBytes(arr, n) -> arrGetByteChecked(arr, n, idx),
+}
+
+/// Construct a `Bytes` buffer from an existing `MutArray Int` and clamped byte count.
+pub verified def bytesFromArray(arr: MutArray Int, n: Int): Bytes =
+    MkBytes(arr, arrEffectiveLen(arr, n))
+
+/// Convert a UTF-8 `String` into a `Bytes` buffer.
+pub verified def bytesFromString(s: String): Bytes = {
+    let n = strLen(s);
+    let arr = arrayNew(n, 0);
+    for (idx = 0)
+        invariant 0 <= idx && idx <= n
+        invariant arrayLen(arr) == n
+        decreases n - idx
+    {
+        if (idx < n) {
+            arraySet(arr, idx, strByteAt(s, idx) & 255);
+            continue(idx + 1)
+        } else ()
+    };
+    MkBytes(arr, n)
+}
+
+verified def bytesToStringArr(arr: MutArray Int, n: Int): String = {
+    let len = arrEffectiveLen(arr, n);
+    let out = bytesWithCap(len);
+    for (idx = 0)
+        invariant 0 <= idx && idx <= len
+        decreases len - idx
+    {
+        if (idx < len) {
+            bytesPushByte(out, arrayGet(arr, idx) & 255);
+            continue(idx + 1)
+        } else ()
+    };
+    stdBytesToString(out)
+}
+
+/// Convert a `Bytes` buffer into a `String` (note: Sidra strings are NUL-terminated; use `Bytes` for binary data containing `0x00`).
+pub verified def bytesToString(bs: Bytes): String = match bs {
+    MkBytes(arr, n) -> bytesToStringArr(arr, n),
+}
+
+/// Create a `Bytes` buffer of length `count` filled with `byteVal & 255`.
+pub verified def bytesRepeat(byteVal: Int, count: Int): Bytes = {
+    let n = if (count < 0) 0 else count;
+    let arr = arrayNew(n, byteVal & 255);
+    MkBytes(arr, n)
+}
+
+/// Return a contiguous byte slice `[start .. start + len)` (clamped to bounds).
+pub def bytesSlice(bs: Bytes, start: Int, len: Int): Bytes = {
+    let total = bytesLen(bs);
+    let s = if (start < 0) 0 else if (start > total) total else start;
+    let avail = total - s;
+    let n = if (len < 0) 0 else if (len > avail) avail else len;
+    let out = arrayNew(n, 0);
+    for (i = 0) {
+        if (i < n) {
+            arraySet(out, i, bytesGet(bs, s + i));
+            continue(i + 1)
+        }
+    };
+    bytesFromArray(out, n)
+}
+
+/// Concatenate two `Bytes` buffers.
+pub def bytesConcat2(a: Bytes, b: Bytes): Bytes = {
+    let la = bytesLen(a);
+    let lb = bytesLen(b);
+    let out = arrayNew(la + lb, 0);
+    for (i = 0) {
+        if (i < la) {
+            arraySet(out, i, bytesGet(a, i));
+            continue(i + 1)
+        }
+    };
+    for (i = 0) {
+        if (i < lb) {
+            arraySet(out, la + i, bytesGet(b, i));
+            continue(i + 1)
+        }
+    };
+    bytesFromArray(out, la + lb)
+}
+
+/// Concatenate a list of `Bytes` buffers into one contiguous buffer.
+pub def bytesConcat(parts: List Bytes): Bytes = {
+    let total = for (cur = parts, acc = 0) {
+        match cur {
+            Nil -> acc,
+            Cons(p, rest) -> continue(rest, acc + bytesLen(p)),
+        }
+    };
+    let out = arrayNew(total, 0);
+    let _ = for (cur = parts, off = 0) {
+        match cur {
+            Nil -> off,
+            Cons(p, rest) -> {
+                let n = bytesLen(p);
+                for (i = 0) {
+                    if (i < n) {
+                        arraySet(out, off + i, bytesGet(p, i));
+                        continue(i + 1)
+                    }
+                };
+                continue(rest, off + n)
+            },
+        }
+    };
+    bytesFromArray(out, total)
+}
+
+verified def constantTimeEqLoop(a: Bytes, b: Bytes, la: Int): Bool
+    requires la >= 0
+= {
+    let diff = for (idx = 0, acc = 0)
+        invariant 0 <= idx && idx <= la
+        decreases la - idx
+    {
+        if (idx < la) {
+            continue(idx + 1, acc | (bytesGet(a, idx) ^ bytesGet(b, idx)))
+        } else acc
+    };
+    diff == 0
+}
+
+/// Constant-time equality on `Bytes` buffers.
+pub verified def constantTimeEqBytes(a: Bytes, b: Bytes): Bool = {
+    let la = bytesLen(a);
+    let lb = bytesLen(b);
+    let same = if (la != lb) false else constantTimeEqLoop(a, b, la);
+    assert(same ==> la == lb);
+    same
+}
+
+/// Constant-time string comparison to avoid timing side channels when verifying hex/Base64 MACs.
+pub verified def constantTimeEq(a: String, b: String): Bool
+    ensures res -> res ==> (strLen(a) == strLen(b))
+= {
+    let la = strLen(a);
+    let lb = strLen(b);
+    if (la != lb) false
+    else {
+        let diff = for (idx = 0, acc = 0)
+            invariant 0 <= idx && idx <= la
+            decreases la - idx
+        {
+            if (idx < la) {
+                continue(idx + 1, acc | (strByteAt(a, idx) ^ strByteAt(b, idx)))
+            } else acc
+        };
+        diff == 0
+    }
+}
